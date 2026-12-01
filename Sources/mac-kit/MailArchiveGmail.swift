@@ -647,7 +647,7 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         var look = env.observe()
         while true {
             if let fresh = gmailArchiveNewCopies(look.allMail, watermark: watermark), let synced = look.synced,
-               fresh.contains(where: { !phantoms.contains($0) && synced.contains($0) }) { taken = true; break }
+               fresh.contains(where: { synced.contains($0) }) { taken = true; break }
             if env.now() - copied >= timing.copyWindow { break }
             env.sleep(timing.poll)
             look = env.observe()
@@ -699,11 +699,9 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
             return GmailArchiveResult(status: .ok, message: "archived (INBOX label removed; copied out of Trash into All Mail)")
         }
         let leftovers = gmailArchiveRetriedOutcome(state: final, watermark: watermark, ignored: ignored).leftovers
-        var message = copies > ignored
-            ? "archived, but only on COPY \(copies) of \(copies): Gmail ignored the first COPY from Trash (Mail.app's Trash session had not seen the message yet; nothing changed on the server), the next one worked. The index shows one server-confirmed copy in All Mail and none in INBOX or Trash \(final.summary)"
-            : "archived, but the COPY out of Trash showed its UID only after \(Int(timing.copyWindow))s, so it was first taken for ignored (no second COPY was made). The index shows one server-confirmed copy in All Mail and none in INBOX or Trash \(final.summary)"
+        var message = "archived, but not cleanly: \(ignored) of the \(copies) COPYs out of Trash showed no UID within \(Int(timing.copyWindow))s and was taken for ignored by Gmail (Mail.app's Trash session had not seen the message yet; such a COPY changes nothing on the server). The index now shows one server-confirmed copy in All Mail and none in INBOX or Trash \(final.summary)"
         if !leftovers.isEmpty {
-            message += ". The ignored COPY left a local-only row (\(leftovers.map(String.init).joined(separator: ", "))) that Mail.app shows in All Mail or moves to \"Recovered Messages\"; it is not a server copy — delete it in Mail.app, do not rescue it"
+            message += ". The COPY taken for ignored left a local-only row (\(leftovers.map(String.init).joined(separator: ", "))) that Mail.app shows in All Mail or moves to \"Recovered Messages\"; it is not a server copy — delete it in Mail.app, do not rescue it"
         }
         return GmailArchiveResult(status: .healed, message: message, stopBatch: true)
     }
