@@ -778,6 +778,47 @@ struct SelfTestCommand: ParsableCommand {
         t.equal(allIgnored.refiledIDs, [501, 501], "stale Trash: no more than copyAttempts COPYs")
         t.check(allIgnored.result.message.contains("still be in Gmail's Trash"),
                 "stale Trash: ...saying where the message is (\(allIgnored.result.message))")
+        // A COPY Gmail did take, but whose UID shows up in the index only after
+        // copyWindow: the look after the next synchronize sees it, so there is
+        // no second COPY.
+        let lateAck = simulateFull { now, times in
+            guard let d = times.deletedAt else { return inInbox }
+            guard let first = times.refiles.first else { return now - d < 2 ? gs([], [500], []) : gs([], [], [501]) }
+            let since = now - first
+            if since < 11 { return gs([], [520], [501], local: [520]) }
+            return since < 11.5 ? gs([], [520], [501]) : gs([], [520], [])
+        }
+        t.equal(lateAck.refiledIDs, [501], "late ack: no second COPY once the first shows its UID (\(lateAck.result.message))")
+        t.check(lateAck.result.status == .healed || lateAck.result.status == .ok,
+                "late ack: archived (\(lateAck.result.status.rawValue))")
+        // The ignored COPY's row is quarantined before the run looks at it.
+        let quickQuarantine = simulateFull { now, times in
+            guard let d = times.deletedAt else { return inInbox }
+            guard let first = times.refiles.first else { return now - d < 2 ? gs([], [500], []) : gs([], [], [501]) }
+            let recovered: [Int64] = now - first < 5 ? [] : [510]
+            if times.refiles.count < 2 {
+                return GmailArchiveState(inbox: [], allMail: now - first < 5 ? [502] : [], trash: [501],
+                                         recovered: recovered, synced: [501])
+            }
+            let since = now - times.refiles[1]
+            return since < 1 ? GmailArchiveState(inbox: [], allMail: [520], trash: [501], recovered: recovered, synced: [520, 501])
+                             : gs([], [520], [], recovered)
+        }
+        t.equal(quickQuarantine.result.status, .healed,
+                "stale Trash: a second COPY that works is HEALED even when the first one's row was already quarantined (\(quickQuarantine.result.message))")
+        t.check(quickQuarantine.result.message.contains("510"), "stale Trash: ...naming the quarantined row")
+        // More quarantined rows than ignored COPYs is not this case.
+        let extraStray = simulateFull { now, times in
+            guard let d = times.deletedAt else { return inInbox }
+            guard let first = times.refiles.first else { return now - d < 2 ? gs([], [500], []) : gs([], [], [501]) }
+            if times.refiles.count < 2 {
+                return GmailArchiveState(inbox: [], allMail: [], trash: [501], recovered: now - first < 5 ? [] : [510], synced: [501])
+            }
+            return now - times.refiles[1] < 1 ? GmailArchiveState(inbox: [], allMail: [520], trash: [501], recovered: [510, 511], synced: [520, 501])
+                                               : gs([], [520], [], [510, 511])
+        }
+        t.check(extraStray.result.status != .ok && extraStray.result.status != .healed,
+                "stale Trash: two quarantined rows after one ignored COPY is neither OK nor HEALED (\(extraStray.result.status.rawValue))")
         // The refile is a COPY: an ignored one cannot delete the message from Gmail.
         let actionScript0 = gmailArchiveActionScript(jobJSON: "{}")
         t.check(actionScript0.contains("Mail.duplicate(target, {to: dest})") && !actionScript0.contains("Mail.move("),

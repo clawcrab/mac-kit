@@ -493,21 +493,22 @@ func gmailArchiveValidMark(_ mark: String?) -> String? {
     return mark
 }
 
-/// After a second COPY: has the message reached the target state? Exactly
-/// one All Mail copy created by this run that the server acknowledged,
-/// ignoring the UID-less rows the ignored COPYs left (`phantoms`), nothing
-/// in INBOX or Trash. Returns the leftovers to report: phantom rows still in
-/// All Mail and copies of this run in Recovered Messages.
+/// After an ignored COPY and a working one: has the message reached the
+/// target state? Exactly one All Mail copy created by this run that the
+/// server acknowledged and nothing in INBOX or Trash. Each ignored COPY
+/// leaves one local-only row — a UID-less All Mail row, which Mail.app later
+/// moves into Recovered Messages — so at most `ignored` such rows are
+/// allowed, and returned to be reported. Anything more is not this case.
 func gmailArchiveRetriedOutcome(state: GmailArchiveState, watermark: Int64,
-                                phantoms: [Int64]) -> (archived: Bool, leftovers: [Int64]) {
+                                ignored: Int) -> (archived: Bool, leftovers: [Int64]) {
     guard let inbox = state.inbox, let allMail = state.allMail, let trash = state.trash,
           let recovered = state.recovered, let synced = state.synced,
           let fresh = gmailArchiveNewCopies(allMail, watermark: watermark) else { return (false, []) }
-    let real = fresh.filter { !phantoms.contains($0) }
-    let stale = allMail.filter { phantoms.contains($0) && !synced.contains($0) }
-    let ok = inbox.isEmpty && trash.isEmpty && real.count == 1 && synced.contains(real[0])
-        && allMail.count == real.count + stale.count
-    return (ok, stale + recovered.filter { $0 > watermark })
+    let real = fresh.filter { synced.contains($0) }
+    let localOnly = fresh.filter { !synced.contains($0) } + recovered.filter { $0 > watermark }
+    let ok = inbox.isEmpty && trash.isEmpty && real.count == 1 && allMail.count == fresh.count
+        && localOnly.count <= ignored
+    return (ok, localOnly)
 }
 
 struct GmailArchiveResult: Equatable {
@@ -616,6 +617,7 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
     }
     var refiled = GmailArchiveStep.notAttempted("no COPY was issued")
     var phantoms: [Int64] = []
+    var ignored = 0
     var copies = 0
     var target = trashID
     while copies < max(1, timing.copyAttempts) {
@@ -625,6 +627,16 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         while !gmailArchiveTrashResynced(markBefore: markBefore, markNow: env.trashMark()),
               env.now() - syncAsked < timing.trashSyncWindow {
             env.sleep(timing.poll)
+        }
+        if copies > 0 {
+            // Before copying again, look once more after the re-sync: if the
+            // last COPY did reach Gmail after all, Trash no longer has it (or
+            // All Mail shows its UID) and there is nothing to copy.
+            let look = env.observe()
+            guard let trash = gmailArchiveNewCopies(look.trash, watermark: watermark), trash == [target],
+                  look.synced?.contains(target) == true,
+                  let fresh = gmailArchiveNewCopies(look.allMail, watermark: watermark),
+                  !fresh.contains(where: { look.synced?.contains($0) == true }) else { break }
         }
         copies += 1
         refiled = refileWithRetries(target)
@@ -642,6 +654,7 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         }
         if taken { break }
         // Ignored: whatever new All Mail row it made is local-only.
+        ignored += 1
         phantoms += (gmailArchiveNewCopies(look.allMail, watermark: watermark) ?? [])
             .filter { !phantoms.contains($0) && look.synced?.contains($0) != true }
         // The server copy must still be the one acknowledged Trash row of this run.
@@ -656,9 +669,9 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
     let refileReturned = env.now()
     var observations: [(at: TimeInterval, state: GmailArchiveState)] = []
     func outcome() -> GmailArchiveVerdict {
-        if !phantoms.isEmpty {
+        if ignored > 0 {
             guard deleted == .done, refiled == .done, let last = observations.last,
-                  gmailArchiveRetriedOutcome(state: last.state, watermark: watermark, phantoms: phantoms).archived
+                  gmailArchiveRetriedOutcome(state: last.state, watermark: watermark, ignored: ignored).archived
             else { return .unknown }
             var since = last.at
             for observation in observations.reversed() {
@@ -682,11 +695,13 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
     }
     let final = observations[observations.count - 1].state
     if outcome() == .archived {
-        if phantoms.isEmpty {
+        if ignored == 0 {
             return GmailArchiveResult(status: .ok, message: "archived (INBOX label removed; copied out of Trash into All Mail)")
         }
-        let leftovers = gmailArchiveRetriedOutcome(state: final, watermark: watermark, phantoms: phantoms).leftovers
-        var message = "archived, but only on COPY \(copies) of \(copies): Gmail ignored the first COPY from Trash (Mail.app's Trash session had not seen the message yet; nothing changed on the server), the next one worked. The index shows one server-confirmed copy in All Mail and none in INBOX or Trash \(final.summary)"
+        let leftovers = gmailArchiveRetriedOutcome(state: final, watermark: watermark, ignored: ignored).leftovers
+        var message = copies > ignored
+            ? "archived, but only on COPY \(copies) of \(copies): Gmail ignored the first COPY from Trash (Mail.app's Trash session had not seen the message yet; nothing changed on the server), the next one worked. The index shows one server-confirmed copy in All Mail and none in INBOX or Trash \(final.summary)"
+            : "archived, but the COPY out of Trash showed its UID only after \(Int(timing.copyWindow))s, so it was first taken for ignored (no second COPY was made). The index shows one server-confirmed copy in All Mail and none in INBOX or Trash \(final.summary)"
         if !leftovers.isEmpty {
             message += ". The ignored COPY left a local-only row (\(leftovers.map(String.init).joined(separator: ", "))) that Mail.app shows in All Mail or moves to \"Recovered Messages\"; it is not a server copy — delete it in Mail.app, do not rescue it"
         }
@@ -700,10 +715,10 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         prefix = "the COPY from Trash to All Mail failed or timed out (\(reason)); "
     } else if case .notAttempted(let reason) = refiled {
         prefix = "deleted from INBOX but the COPY from Trash was refused (\(reason)); "
-    } else if !phantoms.isEmpty {
+    } else if ignored > 0 {
         prefix = "Gmail ignored \(copies == 1 ? "the COPY" : "all \(copies) COPYs") from Trash to All Mail (no UID came back; nothing was deleted, the message should still be in Gmail's Trash); "
     }
-    if deleted != .done || refiled != .done || !phantoms.isEmpty {
+    if deleted != .done || refiled != .done || ignored > 0 {
         // An incomplete run is never judged better than what the index shows,
         // and never as success.
         let shown = gmailArchiveVerdict(final)
