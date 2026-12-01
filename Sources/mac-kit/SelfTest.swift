@@ -594,6 +594,10 @@ struct SelfTestCommand: ParsableCommand {
                 INSERT INTO mailboxes VALUES (40, 'local://4123F0A9-0805-4EE4-B823-16835711F233/Recovered%20Messages%20(Google)');
                 INSERT INTO messages VALUES (560, 83, 15, 1000, 0, 6005);
                 INSERT INTO messages VALUES (561, 83, 40, 1000, 0, NULL);
+                -- 84: Gmail answered the delete's COPY with destination UID 0, which
+                -- Mail.app stores as 4294967295 (2026-12-01, row 51292); 571 got UID 0.
+                INSERT INTO messages VALUES (570, 84, 21, 1000, 0, 4294967295);
+                INSERT INTO messages VALUES (571, 84, 15, 1000, 0, 0);
                 """, nil, nil, nil)
         }
         sqlite3_close(archiveWriter)
@@ -610,6 +614,11 @@ struct SelfTestCommand: ParsableCommand {
                     "index: All Mail + Trash are both reported, a deleted All Mail row is not, and a row without a UID is local-only")
             t.equal(look(81), GmailArchiveState(inbox: [], allMail: nil, trash: [], recovered: [], synced: nil),
                     "index: an unreadable Date fails that place closed")
+            t.equal(look(84), gs([], [571], [570], local: [570, 571]),
+                    "index: a Trash/All Mail row whose UID is 4294967295 or 0 is not server-acknowledged")
+            t.check(!gmailArchiveValidUID(nil) && !gmailArchiveValidUID(0) && !gmailArchiveValidUID(4_294_967_295)
+                        && !gmailArchiveValidUID(-1) && gmailArchiveValidUID(1) && gmailArchiveValidUID(60778),
+                    "index: only 1 ... 2^32-2 is a real IMAP UID")
             var otherBox = gs([], [], [])
             otherBox.elsewhere = [550]
             t.equal(look(82), otherBox, "index: a copy in some other mailbox is in none of the four places, only `elsewhere`")
@@ -683,7 +692,6 @@ struct SelfTestCommand: ParsableCommand {
                     }
                     return String(mark)
                 },
-                rescue: { id in rescuedIDs.append(id); if rescue == .done { times.rescues.append(clock) }; return rescue },
                 now: { clock },
                 sleep: { clock += $0 })
             let result = gmailArchiveRun(id: 500, env: env)
@@ -763,7 +771,7 @@ struct SelfTestCommand: ParsableCommand {
         // first refile) to exercise what happens after it.
         let gateOff = { () -> GmailArchiveTiming in
             var timing = GmailArchiveTiming(); timing.trashSyncWindow = 0; return timing }()
-        func simulateRepair(rescue: GmailArchiveStep = .done, resync: Bool = true,
+        func simulateRepair(resync: Bool = true,
                             mark: ((TimeInterval, SimClock) -> String?)? = nil,
                             world: @escaping (TimeInterval, SimClock) -> GmailArchiveState) -> ArchiveSim {
             var clock: TimeInterval = 0
@@ -778,7 +786,6 @@ struct SelfTestCommand: ParsableCommand {
                     if let mark { return mark(clock, times) }
                     return String(100 + (resync ? 10 * (times.refiles + times.rescues).filter { clock - $0 >= 1 }.count : 0))
                 },
-                rescue: { id in rescuedIDs.append(id); if rescue == .done { times.rescues.append(clock) }; return rescue },
                 now: { clock },
                 sleep: { clock += $0 })
             let result = gmailArchiveRun(id: 500, env: env, timing: gateOff)
@@ -793,65 +800,47 @@ struct SelfTestCommand: ParsableCommand {
         t.check(backInTrash.result.message.contains("Recovered Messages") && backInTrash.result.message.contains("503"),
                 "repair: the stale quarantined copy left behind is named in the result")
         t.check(backInTrash.result.stopBatch, "repair: a repaired archive stops the rest of the batch")
-        t.equal(backInTrash.rescuedIDs, [], "repair: nothing is rescued while a server copy exists")
-        // 2026-11-28 (Nordstrom): Gmail expunged it from Trash; only the quarantined copy is left.
-        func expunged(_ now: TimeInterval, _ times: SimClock) -> GmailArchiveState {
+        // 2026-11-28 (Nordstrom): the index shows the message only in Recovered
+        // Messages. That is not proof Gmail lacks it, so nothing is uploaded.
+        func onlyInRecovered(_ now: TimeInterval, _ times: SimClock) -> GmailArchiveState {
             guard let d = times.deletedAt else { return inInbox }
             guard let first = times.refiles.first else { return now - d < 2 ? gs([], [500], []) : gs([], [], [501]) }
-            if let rescued = times.rescues.first {
-                return now - rescued < 1 ? gs([], [], [], [503]) : gs([], [506], [])
-            }
-            let sinceRefile = now - first
-            if sinceRefile < 11 { return gs([], [502], [], local: [502]) }
-            return gs([], [], [], [503])
+            return now - first < 11 ? gs([], [502], [], local: [502]) : gs([], [], [], [503])
         }
-        let onlyQuarantined = simulateRepair(world: expunged)
-        t.equal(onlyQuarantined.result.status, .healed,
-                "repair: gone from Gmail, one quarantined copy -> moved into All Mail, HEALED (\(onlyQuarantined.result.message))")
-        t.equal(onlyQuarantined.rescuedIDs, [503], "repair: the rescue moves exactly this run's quarantined copy")
+        let onlyQuarantined = simulateRepair(world: onlyInRecovered)
+        t.equal(onlyQuarantined.result.status, .error,
+                "repair: shown only in Recovered Messages is an ERROR, not repaired (\(onlyQuarantined.result.message))")
+        t.check(onlyQuarantined.result.message.contains("Recovered Messages")
+                    && onlyQuarantined.result.message.contains("nothing was uploaded"),
+                "repair: ...naming the quarantine and saying nothing was uploaded")
         t.equal(onlyQuarantined.refiledIDs, [501], "repair: no second refile when nothing is in Trash")
-        let notResynced = simulateRepair(resync: false, world: expunged)
-        t.equal(notResynced.rescuedIDs, [], "repair: no rescue until Mail.app has re-synced Trash since the refile")
-        t.equal(notResynced.result.status, .error, "repair: ...and the quarantine is reported as an ERROR")
-        let rescueRefused = simulateRepair(rescue: .notAttempted("lookup failed"), world: expunged)
-        t.equal(rescueRefused.result.status, .error, "repair: a refused rescue leaves an ERROR")
-        t.check(rescueRefused.result.message.contains("Recovered Messages"), "repair: ...naming the quarantine")
-        let rescueNoUpload = simulateRepair { now, times in
-            times.rescues.isEmpty ? expunged(now, times) : gs([], [506], [], local: [506])
+        // 2026-12-01 (Starbucks): Gmail gave the delete's copy UID 0 and moved
+        // nothing; Mail.app dropped its INBOX row, quarantined the rest, and only
+        // a full re-sync ~2 min later brought the INBOX row back.
+        let uidZero = simulateFull { now, times in
+            guard let d = times.deletedAt else { return inInbox }
+            let since = now - d
+            if since < 1 { return gs([], [500], []) }
+            if since < 40 { return gs([], [], [501], local: [501]) }   // UID 4294967295: not acknowledged
+            if since < 110 { return gs([], [], [], [503]) }
+            return gs([510], [510], [], [503])                          // the INBOX row is back
         }
-        t.check(rescueNoUpload.result.status != .ok && rescueNoUpload.result.status != .healed,
-                "repair: a rescued copy the server never acknowledges is not HEALED (\(rescueNoUpload.result.status.rawValue))")
-        let twoStrays = simulateRepair { now, times in
-            let look = expunged(now, times)
-            return look == gs([], [], [], [503]) ? gs([], [], [], [503, 507]) : look
-        }
-        t.equal(twoStrays.rescuedIDs, [], "repair: two quarantined copies are not guessed between")
-        t.check(twoStrays.result.status != .ok && twoStrays.result.status != .healed, "repair: ...and it is not HEALED")
-        // No usable baseline right after the refile: a later readable mark proves nothing.
-        let noBaseline = simulateRepair(mark: { now, times in
-            guard let refiled = times.refiles.first else { return "100" }
-            return now - refiled < 0.25 ? nil : "300"
-        }, world: expunged)
-        t.equal(noBaseline.rescuedIDs, [], "repair: no rescue without a readable Trash mark right after the refile")
-        t.check(noBaseline.result.status != .healed && noBaseline.result.status != .ok, "repair: ...and it is not HEALED")
-        // A matching copy elsewhere on the server (e.g. Spam) means Gmail still has it.
-        let inSpam = simulateRepair { now, times in
-            var look = expunged(now, times)
-            look.elsewhere = [508]
-            return look
-        }
-        t.equal(inSpam.rescuedIDs, [], "repair: no rescue while a copy exists in another Gmail mailbox")
-        t.check(inSpam.result.status != .healed && inSpam.result.status != .ok, "repair: ...and it is not HEALED")
-        t.equal(gmailArchiveHealPlan(state: gs([], [], [480], [503]), watermark: 500, trashResynced: true), .none,
+        t.equal(uidZero.refiledIDs, [], "uid 0: a Trash copy without a real UID is never refiled")
+        t.check(uidZero.result.status != .ok && uidZero.result.status != .healed && uidZero.result.stopBatch,
+                "uid 0: not OK, not HEALED, and the batch stops (\(uidZero.result.status.rawValue): \(uidZero.result.message))")
+        t.equal(gmailArchiveHealPlan(state: gs([], [], [], [503]), watermark: 500), .none,
+                "repair: a quarantined copy alone is never acted on")
+        t.equal(gmailArchiveHealPlan(state: gs([], [], [480], [503]), watermark: 500), .none,
                 "repair: a Trash row older than the run is never refiled")
-        t.equal(gmailArchiveHealPlan(state: gs([], [], [504], [503]), watermark: 500, trashResynced: false), .refileAgain(504),
+        t.equal(gmailArchiveHealPlan(state: gs([], [], [504], [503]), watermark: 500), .refileAgain(504),
                 "repair: this run's server copy back in Trash is refiled again")
-        t.equal(gmailArchiveHealPlan(state: gs([], [], [], [503]), watermark: 500, trashResynced: true), .rescue(503),
-                "repair: only a quarantined copy of this run left, Trash re-synced -> rescue")
-        t.equal(gmailArchiveHealPlan(state: gs([], [], [], [480]), watermark: 500, trashResynced: true), .none,
-                "repair: a quarantined copy older than the run is never rescued")
-        t.equal(gmailArchiveHealPlan(state: gs([], [], [], [480, 503]), watermark: 500, trashResynced: true), .none,
-                "repair: no rescue next to an older quarantined copy")
+        t.equal(gmailArchiveHealPlan(state: gs([], [], [504], [503], local: [504]), watermark: 500), .none,
+                "repair: a Trash copy without a real UID is not refiled again")
+        t.equal(gmailArchiveHealPlan(state: gs([504], [504], [504]), watermark: 500), .none,
+                "repair: nothing is refiled while the index shows it in INBOX")
+        var spam = gs([], [], [504], [503]); spam.elsewhere = [508]
+        t.equal(gmailArchiveHealPlan(state: spam, watermark: 500), .none,
+                "repair: nothing is refiled while a copy sits in another Gmail mailbox")
         t.check(gmailArchiveTrashReady(markAtArrival: "100", markNow: "100", waited: 10, timing: GmailArchiveTiming()) == false
                     && gmailArchiveTrashReady(markAtArrival: "100", markNow: "200", waited: 1, timing: GmailArchiveTiming()) == false
                     && gmailArchiveTrashReady(markAtArrival: "100", markNow: "200", waited: 4, timing: GmailArchiveTiming())
