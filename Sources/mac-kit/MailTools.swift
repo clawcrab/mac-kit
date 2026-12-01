@@ -1172,6 +1172,9 @@ func mailArchiveScript(jobsJSON json: String) -> String {
 /// identified, or the run timed out) are neither success nor a known failure.
 enum MailArchiveStatus: String {
     case ok = "OK", error = "ERROR", ambiguous = "AMBIGUOUS", unknown = "UNKNOWN"
+    /// Gmail only: the archive failed and was repaired (see MailArchiveGmail.swift).
+    /// The message is in All Mail, but this is reported apart from OK.
+    case healed = "HEALED"
 
     /// Status token on a line from the archive script.
     init(token: String) {
@@ -1338,6 +1341,8 @@ func mailArchiveText(ids requested: [Int64]) throws -> String {
     var header = "Archived \(okCount) of \(ids.count) message(s)"
     let ambiguous = ordered.filter { $0.status == .ambiguous }.count
     let unknown = ordered.filter { $0.status == .unknown }.count
+    let healed = ordered.filter { $0.status == .healed }.count
+    if healed > 0 { header += ", \(healed) archived only after a repair (HEALED)" }
     if ambiguous > 0 { header += ", \(ambiguous) ambiguous" }
     if unknown > 0 { header += ", \(unknown) unknown" }
     var lines = [header + ":"]
