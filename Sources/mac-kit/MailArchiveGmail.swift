@@ -76,15 +76,28 @@ import Foundation
 // Neither wait is a guarantee; the repair below is what catches a failure.
 
 // Repair. When the settled index does not show an archive, the run looks
-// once more after Mail.app has had time to quarantine and re-sync:
-//   • the message is in Trash again (a server copy, with a UID) and nowhere
-//     in All Mail → refile that copy once more;
-//   • it is nowhere on the server (no INBOX / All Mail / Trash copy, Trash
-//     re-synced since the refile) and exactly one copy of this run sits in
-//     "Recovered Messages" → move that copy into All Mail (the
-//     mail_rescue_recovered move; Mail.app uploads it).
-// A repaired archive is reported as HEALED, never OK, with what was done
-// and any stale local copy left in Recovered Messages.
+// once more after Mail.app has had time to quarantine and re-sync: if the
+// message is in Trash again (a server copy, with a valid UID) and nowhere
+// in INBOX or All Mail, that copy is refiled once more. A repaired archive
+// is reported as HEALED, never OK, with what was done and any stale local
+// copy left in Recovered Messages.
+//
+// The repair never uploads the quarantined copy ("Recovered Messages" ->
+// All Mail), even when the index shows the message nowhere else. A copy
+// missing from the local index is not missing from Gmail: on 2026-12-01
+// (Starbucks, row 51292) Gmail answered the delete's COPY with a COPYUID
+// whose destination UID was 0 and moved nothing, so the message never left
+// INBOX on the server; Mail.app had already dropped its local INBOX/All Mail
+// row, quarantined its UID-less Trash/All Mail rows, and only put the
+// INBOX row back on a full All Mail re-sync about two minutes later — after
+// that version of the repair had uploaded the quarantined copy, leaving two
+// copies in Gmail. The quarantined copy is never the only copy that could
+// be lost (it stays in Recovered Messages), so it is reported and left for
+// mail_rescue_recovered once Gmail has been checked.
+//
+// A UID is only a server acknowledgement when it is a real IMAP UID
+// (1 ... 2^32-2). Mail.app stores Gmail's "UID 0" as 4294967295 (-1 as an
+// unsigned 32-bit value), which is no acknowledgement at all.
 
 let gmailInboxPath = "INBOX"
 let gmailAllMailName = "All Mail"
@@ -228,7 +241,7 @@ func gmailArchiveObserve(db: ReadOnlyDB, boxes: GmailArchiveBoxes, messageHash: 
     for row in raw {
         guard let id = row[0].intValue, let box = row[1].intValue else { return .unreadable }
         rows.append(GmailArchiveRow(id: id, mailbox: box, ds: row[2].intValue,
-                                    deleted: (row[3].intValue ?? 0) != 0, synced: row[4].intValue != nil,
+                                    deleted: (row[3].intValue ?? 0) != 0, synced: gmailArchiveValidUID(row[4].intValue),
                                     inboxLabel: (row[5].intValue ?? 0) != 0,
                                     recovered: gmailArchiveIsRecovered(mailboxURL: row[6].stringValue,
                                                                        name: boxes.recoveredName)))
@@ -469,8 +482,6 @@ struct GmailArchiveEnv {
     var refile: (_ trashID: Int64) -> GmailArchiveStep
     /// The Trash mailbox's alleged_change_identifier (nil when unreadable).
     var trashMark: () -> String? = { nil }
-    /// Move one "Recovered Messages" row into All Mail (the repair).
-    var rescue: (_ recoveredID: Int64) -> GmailArchiveStep = { _ in .notAttempted("no rescue in this environment") }
     var now: () -> TimeInterval
     var sleep: (TimeInterval) -> Void
 }
@@ -478,23 +489,28 @@ struct GmailArchiveEnv {
 /// What the repair may do with a settled, non-archived state.
 enum GmailArchiveHealPlan: Equatable {
     case none
-    /// A server copy is back in Trash (with a UID) and none in All Mail.
+    /// A server copy is back in Trash (with a valid UID) and none in INBOX
+    /// or All Mail. (Gmail cannot hold one message in Trash and All Mail at
+    /// once, so a server-acknowledged Trash copy is where the message is.)
     case refileAgain(Int64)
-    /// No server copy anywhere, Trash re-synced since the refile, and exactly
-    /// one copy created by this run in Recovered Messages.
-    case rescue(Int64)
 }
 
-func gmailArchiveHealPlan(state: GmailArchiveState, watermark: Int64, trashResynced: Bool) -> GmailArchiveHealPlan {
+func gmailArchiveHealPlan(state: GmailArchiveState, watermark: Int64) -> GmailArchiveHealPlan {
     guard let inbox = state.inbox, let allMail = state.allMail, let trash = state.trash,
-          let recovered = state.recovered, let synced = state.synced, let elsewhere = state.elsewhere,
+          let synced = state.synced, let elsewhere = state.elsewhere,
           inbox.isEmpty, allMail.isEmpty, elsewhere.isEmpty else { return .none }
     // Only a copy this run created (the precheck refused any Trash copy
     // that was there before) is ever refiled again.
     if trash.count == 1, trash[0] > watermark, synced.contains(trash[0]) { return .refileAgain(trash[0]) }
-    let strays = recovered.filter { $0 > watermark }
-    if trash.isEmpty, trashResynced, strays.count == 1, recovered.count == 1 { return .rescue(strays[0]) }
     return .none
+}
+
+/// Is this messages.remote_id a real IMAP UID the server handed out?
+/// nil = not acknowledged yet; 0 and 4294967295 (Gmail's "UID 0" as Mail.app
+/// stores it) = acknowledged with no usable UID.
+func gmailArchiveValidUID(_ remoteID: Int64?) -> Bool {
+    guard let remoteID else { return false }
+    return remoteID >= 1 && remoteID < 4_294_967_295
 }
 
 /// A Trash mark that can be compared: readable, non-empty, not Mail.app's "0".
@@ -631,9 +647,6 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         return step
     }
     let refiled = refileWithRetries(trashID)
-    // Baseline for "Trash re-synced since the refile" (the repair's rescue
-    // needs it): read once the refile call has returned.
-    let markAfterRefile = gmailArchiveValidMark(env.trashMark())
 
     // The refile settles asynchronously too, and the index passes through
     // transient states (All Mail and Trash both listed). Poll until
@@ -690,14 +703,10 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
     var lastChange = env.now()
     let healStarted = env.now()
     while env.now() - healStarted < timing.healWindow {
-        // Mark first: a look taken after it can only be newer than the sync
-        // the mark proves, never older.
-        let mark = env.trashMark()
         let look = env.observe()
         if look != final { final = look; lastChange = env.now() }
-        let resynced = markAfterRefile != nil && gmailArchiveValidMark(mark) != nil && mark != markAfterRefile
         if env.now() - lastChange >= timing.healStableGap {
-            plan = gmailArchiveHealPlan(state: final, watermark: watermark, trashResynced: resynced)
+            plan = gmailArchiveHealPlan(state: final, watermark: watermark)
             if plan != .none { break }
         }
         env.sleep(timing.poll)
@@ -707,13 +716,10 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
     switch plan {
     case .none:
         let (status, message) = gmailArchiveFailure(gmailArchiveVerdict(final), state: final, prefix: prefix)
-        return GmailArchiveResult(status: status, message: message + " — no safe repair was possible", stopBatch: true)
+        return GmailArchiveResult(status: status, message: message + " — no safe repair was possible; a message the local index shows nowhere may still be on Gmail (e.g. still in INBOX), so nothing was uploaded", stopBatch: true)
     case .refileAgain(let id):
         repair = "the message was back in Gmail's Trash, so it was refiled again (Trash row \(id))"
         step = refileWithRetries(id)
-    case .rescue(let id):
-        repair = "Gmail no longer had the message anywhere, so the copy Mail.app quarantined in \"Recovered Messages\" (row \(id)) was moved into All Mail"
-        step = env.rescue(id)
     }
     let why = "Mail.app's refile from Trash did not reach Gmail \(failedAs.summary); "
     guard step == .done else {
@@ -775,24 +781,6 @@ func gmailArchiveLiveEnv(id: Int64, messageID: String, messageHash: Int64, dateS
         trashMark: {
             (try? store.db.query("SELECT alleged_change_identifier FROM mailboxes WHERE ROWID = ?", [.int(boxes.trash)]))?
                 .first?.first?.stringValue
-        },
-        rescue: { recoveredID in
-            let job: [String: Any] = ["id": recoveredID, "mid": messageID, "ds": dateSent,
-                                      "accountId": boxes.accountUUID, "allMailPath": boxes.allMailPath,
-                                      "recovered": boxes.recoveredName]
-            guard let data = try? JSONSerialization.data(withJSONObject: job) else {
-                return .notAttempted("could not encode the request")
-            }
-            do {
-                switch rescueMove(fromScriptOutput: try runJXA(
-                    mailRescueScript(jobJSON: String(decoding: data, as: UTF8.self)), timeout: callTimeout)) {
-                case .moved: return .done
-                case .notAttempted(let reason): return .notAttempted(reason)
-                case .indeterminate(let reason): return .indeterminate(reason)
-                }
-            } catch {
-                return .indeterminate("the Mail.app call failed or timed out (\(error))")
-            }
         },
         now: { Date().timeIntervalSinceReferenceDate },
         sleep: { Thread.sleep(forTimeInterval: $0) })
