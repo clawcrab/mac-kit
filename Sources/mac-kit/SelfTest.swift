@@ -610,7 +610,9 @@ struct SelfTestCommand: ParsableCommand {
                     "index: All Mail + Trash are both reported, a deleted All Mail row is not, and a row without a UID is local-only")
             t.equal(look(81), GmailArchiveState(inbox: [], allMail: nil, trash: [], recovered: [], synced: nil),
                     "index: an unreadable Date fails that place closed")
-            t.equal(look(82), gs([], [], []), "index: a copy in some other mailbox is not in any known place")
+            var otherBox = gs([], [], [])
+            otherBox.elsewhere = [550]
+            t.equal(look(82), otherBox, "index: a copy in some other mailbox is in none of the four places, only `elsewhere`")
             t.equal(look(4242), gs([], [], []), "index: an unknown message is nowhere")
             t.equal(look(83), gs([], [560], [], [561]),
                     "index: a quarantine mailbox created after the mailboxes were resolved is still seen")
@@ -762,6 +764,7 @@ struct SelfTestCommand: ParsableCommand {
         let gateOff = { () -> GmailArchiveTiming in
             var timing = GmailArchiveTiming(); timing.trashSyncWindow = 0; return timing }()
         func simulateRepair(rescue: GmailArchiveStep = .done, resync: Bool = true,
+                            mark: ((TimeInterval, SimClock) -> String?)? = nil,
                             world: @escaping (TimeInterval, SimClock) -> GmailArchiveState) -> ArchiveSim {
             var clock: TimeInterval = 0
             var times = SimClock()
@@ -771,7 +774,10 @@ struct SelfTestCommand: ParsableCommand {
                 observe: { world(clock, times) },
                 delete: { times.deletedAt = clock; return .done },
                 refile: { id in refiledIDs.append(id); times.refiles.append(clock); return .done },
-                trashMark: { String(100 + (resync ? 10 * (times.refiles + times.rescues).filter { clock - $0 >= 1 }.count : 0)) },
+                trashMark: {
+                    if let mark { return mark(clock, times) }
+                    return String(100 + (resync ? 10 * (times.refiles + times.rescues).filter { clock - $0 >= 1 }.count : 0))
+                },
                 rescue: { id in rescuedIDs.append(id); if rescue == .done { times.rescues.append(clock) }; return rescue },
                 now: { clock },
                 sleep: { clock += $0 })
@@ -821,6 +827,31 @@ struct SelfTestCommand: ParsableCommand {
         }
         t.equal(twoStrays.rescuedIDs, [], "repair: two quarantined copies are not guessed between")
         t.check(twoStrays.result.status != .ok && twoStrays.result.status != .healed, "repair: ...and it is not HEALED")
+        // No usable baseline right after the refile: a later readable mark proves nothing.
+        let noBaseline = simulateRepair(mark: { now, times in
+            guard let refiled = times.refiles.first else { return "100" }
+            return now - refiled < 0.25 ? nil : "300"
+        }, world: expunged)
+        t.equal(noBaseline.rescuedIDs, [], "repair: no rescue without a readable Trash mark right after the refile")
+        t.check(noBaseline.result.status != .healed && noBaseline.result.status != .ok, "repair: ...and it is not HEALED")
+        // A matching copy elsewhere on the server (e.g. Spam) means Gmail still has it.
+        let inSpam = simulateRepair { now, times in
+            var look = expunged(now, times)
+            look.elsewhere = [508]
+            return look
+        }
+        t.equal(inSpam.rescuedIDs, [], "repair: no rescue while a copy exists in another Gmail mailbox")
+        t.check(inSpam.result.status != .healed && inSpam.result.status != .ok, "repair: ...and it is not HEALED")
+        t.equal(gmailArchiveHealPlan(state: gs([], [], [480], [503]), watermark: 500, trashResynced: true), .none,
+                "repair: a Trash row older than the run is never refiled")
+        t.equal(gmailArchiveHealPlan(state: gs([], [], [504], [503]), watermark: 500, trashResynced: false), .refileAgain(504),
+                "repair: this run's server copy back in Trash is refiled again")
+        t.equal(gmailArchiveHealPlan(state: gs([], [], [], [503]), watermark: 500, trashResynced: true), .rescue(503),
+                "repair: only a quarantined copy of this run left, Trash re-synced -> rescue")
+        t.equal(gmailArchiveHealPlan(state: gs([], [], [], [480]), watermark: 500, trashResynced: true), .none,
+                "repair: a quarantined copy older than the run is never rescued")
+        t.equal(gmailArchiveHealPlan(state: gs([], [], [], [480, 503]), watermark: 500, trashResynced: true), .none,
+                "repair: no rescue next to an older quarantined copy")
         t.check(gmailArchiveTrashReady(markAtArrival: "100", markNow: "100", waited: 10, timing: GmailArchiveTiming()) == false
                     && gmailArchiveTrashReady(markAtArrival: "100", markNow: "200", waited: 1, timing: GmailArchiveTiming()) == false
                     && gmailArchiveTrashReady(markAtArrival: "100", markNow: "200", waited: 4, timing: GmailArchiveTiming())

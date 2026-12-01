@@ -155,15 +155,18 @@ struct GmailArchiveState: Equatable {
     /// The All Mail / Trash matches the server has acknowledged (the row has
     /// an IMAP UID in remote_id). A row without one exists only locally so far.
     var synced: [Int64]? = []
+    /// Matches in any other mailbox (Spam, Sent, Important, ...): a server
+    /// copy the four places above do not cover.
+    var elsewhere: [Int64]? = []
 
-    static let unreadable = GmailArchiveState(inbox: nil, allMail: nil, trash: nil, recovered: nil, synced: nil)
+    static let unreadable = GmailArchiveState(inbox: nil, allMail: nil, trash: nil, recovered: nil, synced: nil, elsewhere: nil)
 
     var summary: String {
         func f(_ ids: [Int64]?) -> String {
             guard let ids else { return "?" }
             return ids.isEmpty ? "0" : "\(ids.count) [\(ids.map(String.init).joined(separator: ","))]"
         }
-        return "(inbox=\(f(inbox)) allMail=\(f(allMail)) trash=\(f(trash)) recovered=\(f(recovered)) server-confirmed=\(f(synced)))"
+        return "(inbox=\(f(inbox)) allMail=\(f(allMail)) trash=\(f(trash)) recovered=\(f(recovered)) server-confirmed=\(f(synced))\(elsewhere == [] ? "" : " elsewhere=\(f(elsewhere))"))"
     }
 }
 
@@ -212,7 +215,8 @@ func gmailArchivePartition(_ rows: [GmailArchiveRow], boxes: GmailArchiveBoxes, 
         allMail: pick { $0.mailbox == boxes.allMail && !$0.deleted },
         trash: pick { $0.mailbox == boxes.trash },
         recovered: pick { $0.recovered },
-        synced: pick { $0.synced && !$0.recovered && (($0.mailbox == boxes.allMail && !$0.deleted) || $0.mailbox == boxes.trash) })
+        synced: pick { $0.synced && !$0.recovered && (($0.mailbox == boxes.allMail && !$0.deleted) || $0.mailbox == boxes.trash) },
+        elsewhere: pick { !$0.recovered && ![boxes.inbox, boxes.allMail, boxes.trash].contains($0.mailbox) && !$0.inboxLabel })
 }
 
 /// One observation = one query = one snapshot. Unreadable when it fails.
@@ -453,7 +457,7 @@ func gmailArchiveTrashReady(markAtArrival: String?, markNow: String?, waited: Ti
                             timing: GmailArchiveTiming) -> Bool {
     if waited >= timing.trashSyncWindow { return true }
     guard waited >= timing.refileMinDelay else { return false }
-    guard let markNow, !markNow.isEmpty, markNow != "0" else { return false }
+    guard let markNow = gmailArchiveValidMark(markNow) else { return false }
     return markNow != markAtArrival
 }
 
@@ -483,12 +487,20 @@ enum GmailArchiveHealPlan: Equatable {
 
 func gmailArchiveHealPlan(state: GmailArchiveState, watermark: Int64, trashResynced: Bool) -> GmailArchiveHealPlan {
     guard let inbox = state.inbox, let allMail = state.allMail, let trash = state.trash,
-          let recovered = state.recovered, let synced = state.synced, inbox.isEmpty else { return .none }
-    if allMail.contains(where: { synced.contains($0) }) { return .none }
-    if trash.count == 1, synced.contains(trash[0]), allMail.isEmpty { return .refileAgain(trash[0]) }
+          let recovered = state.recovered, let synced = state.synced, let elsewhere = state.elsewhere,
+          inbox.isEmpty, allMail.isEmpty, elsewhere.isEmpty else { return .none }
+    // Only a copy this run created (the precheck refused any Trash copy
+    // that was there before) is ever refiled again.
+    if trash.count == 1, trash[0] > watermark, synced.contains(trash[0]) { return .refileAgain(trash[0]) }
     let strays = recovered.filter { $0 > watermark }
-    if trash.isEmpty, allMail.isEmpty, trashResynced, strays.count == 1, recovered.count == 1 { return .rescue(strays[0]) }
+    if trash.isEmpty, trashResynced, strays.count == 1, recovered.count == 1 { return .rescue(strays[0]) }
     return .none
+}
+
+/// A Trash mark that can be compared: readable, non-empty, not Mail.app's "0".
+func gmailArchiveValidMark(_ mark: String?) -> String? {
+    guard let mark, !mark.isEmpty, mark != "0" else { return nil }
+    return mark
 }
 
 /// Has a repair reached the target state? Exactly one All Mail copy created
@@ -618,8 +630,10 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         }
         return step
     }
-    let markAtRefile = env.trashMark()
     let refiled = refileWithRetries(trashID)
+    // Baseline for "Trash re-synced since the refile" (the repair's rescue
+    // needs it): read once the refile call has returned.
+    let markAfterRefile = gmailArchiveValidMark(env.trashMark())
 
     // The refile settles asynchronously too, and the index passes through
     // transient states (All Mail and Trash both listed). Poll until
@@ -679,7 +693,7 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         let look = env.observe()
         if look != final { final = look; lastChange = env.now() }
         let mark = env.trashMark()
-        let resynced = mark != nil && mark != "0" && mark != markAtRefile
+        let resynced = markAfterRefile != nil && gmailArchiveValidMark(mark) != nil && mark != markAfterRefile
         if env.now() - lastChange >= timing.healStableGap {
             plan = gmailArchiveHealPlan(state: final, watermark: watermark, trashResynced: resynced)
             if plan != .none { break }
