@@ -825,8 +825,8 @@ struct SelfTestCommand: ParsableCommand {
                     && gmailArchiveTrashReady(markAtArrival: "100", markNow: "200", waited: 1, timing: GmailArchiveTiming()) == false
                     && gmailArchiveTrashReady(markAtArrival: "100", markNow: "200", waited: 4, timing: GmailArchiveTiming())
                     && gmailArchiveTrashReady(markAtArrival: "100", markNow: "0", waited: 10, timing: GmailArchiveTiming()) == false
-                    && gmailArchiveTrashReady(markAtArrival: "100", markNow: "100", waited: 19, timing: GmailArchiveTiming()) == false
-                    && gmailArchiveTrashReady(markAtArrival: nil, markNow: nil, waited: 20, timing: GmailArchiveTiming()),
+                    && gmailArchiveTrashReady(markAtArrival: "100", markNow: "100", waited: 24, timing: GmailArchiveTiming()) == false
+                    && gmailArchiveTrashReady(markAtArrival: nil, markNow: nil, waited: 25, timing: GmailArchiveTiming()),
                 "gate: ready only after the Trash mark changed and the minimum delay passed, or after the window")
 
         // The 2026-11-27 false OK: the refile shows a clean local archive for

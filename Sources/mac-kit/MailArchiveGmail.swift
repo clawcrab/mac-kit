@@ -68,11 +68,11 @@ import Foundation
 // its UID, Mail.app has re-selected Trash since, and a fresh SELECT sees the
 // message — then `refileMinDelay` is enough. Gmail often pushes nothing to
 // the idle Trash session, though (measured 2026-12-01: the push came after
-// 12s in one run and not within 20-30s in two others, and the mark did not
-// move); the session then only learns of the message when Mail.app next
-// talks to it — its periodic re-select, or the EXPUNGE it sends before
-// acting. Refiles that went out 6s to 32s after the copy all worked, so
-// without the signal the refile goes out after `trashSyncWindow`.
+// 3.5s, 12s and 19s in three runs and not within 20-30s in two others, and
+// the mark did not move); the session then only learns of the message when
+// Mail.app next talks to it — its periodic re-select, or the EXPUNGE it
+// sends before acting. Refiles that went out 6s to 32s after the copy all
+// worked, so without the signal the refile goes out after `trashSyncWindow`.
 // Neither wait is a guarantee; the repair below is what catches a failure.
 
 // Repair. When the settled index does not show an archive, the run looks
@@ -436,7 +436,7 @@ struct GmailArchiveTiming {
     var refileMinDelay: TimeInterval = 4
     /// Without a Trash re-sync, the refile goes out this long after the
     /// Trash copy got its UID.
-    var trashSyncWindow: TimeInterval = 20
+    var trashSyncWindow: TimeInterval = 25
     /// How long the repair waits, after the settle window, for the index to
     /// show something it can act on and hold it for `healStableGap`.
     var healWindow: TimeInterval = 60
