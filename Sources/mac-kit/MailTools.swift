@@ -1093,9 +1093,9 @@ func mailSendText(to: String, subject: String, body: String,
 //     What DOES remove the INBOX label is forcing Mail.app to issue real IMAP
 //     moves between mailboxes that don't already hold the message: delete the
 //     INBOX copy (Mail routes it to Trash — this drops the INBOX label on the
-//     server) and immediately move it from Trash into All Mail (this drops the
+//     server) and then copy it from Trash into All Mail (on Gmail this drops the
 //     Trash label, leaving the message archived in All Mail with no INBOX and
-//     no Trash label). Both hops are real server operations, so the archive
+//     no Trash label; a copy, not a move — see MailArchiveGmail.swift). Both hops are real server operations, so the archive
 //     sticks. Nothing is ever deleted — the message ends up in All Mail and is
 //     fully recoverable. (Gmail categories / Important / Starred labels may be
 //     dropped by the round-trip; that is acceptable for an inbox-archive tool.)

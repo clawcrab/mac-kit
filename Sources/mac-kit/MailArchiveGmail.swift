@@ -3,7 +3,7 @@ import Foundation
 // MARK: mail_archive, Gmail path — observe in the Envelope Index, act by id
 //
 // Archiving a Gmail message means dropping its INBOX label: delete the INBOX
-// copy (Mail.app routes it to Trash) and refile the Trash copy into All Mail
+// copy (Mail.app routes it to Trash) and copy the Trash copy into All Mail
 // (see the mail_archive notes in MailTools.swift for why a plain move is a
 // server-side no-op).
 //
@@ -20,7 +20,7 @@ import Foundation
 //     and matched by fingerprint (Message-ID + Date header). For Gmail,
 //     "in INBOX" is a row in the `labels` table on the All Mail row;
 //   • Mail.app is only asked to act, in two short calls: delete the caller's
-//     exact row from INBOX, then move the new Trash row to All Mail. Each
+//     exact row from INBOX, then copy the new Trash row to All Mail. Each
 //     call finds its message with `whose({id: …})` in INBOX / Trash — small
 //     mailboxes, and (unlike byId) a lookup that fails when the message is
 //     not in that mailbox — and checks its Message-ID and Date before acting.
@@ -61,39 +61,39 @@ import Foundation
 // one left (11-28). The refile that worked that morning went out 6.3s
 // after, once the Trash session had re-selected Trash.
 //
-// So the refile also waits until Mail.app's Trash session has most likely
-// caught up. There is no index field that says so directly. The fast signal
-// is the Trash mailbox's alleged_change_identifier (the HIGHESTMODSEQ
-// Mail.app last synced Trash to): when it changes after the Trash row got
-// its UID, Mail.app has re-selected Trash since, and a fresh SELECT sees the
-// message — then `refileMinDelay` is enough. Gmail often pushes nothing to
-// the idle Trash session, though (measured 2026-12-01: the push came after
-// 3.5s, 12s and 19s in three runs and not within 20-30s in two others, and
-// the mark did not move); the session then only learns of the message when
-// Mail.app next talks to it — its periodic re-select, or the EXPUNGE it
-// sends before acting. Refiles that went out 6s to 32s after the copy all
-// worked, so without the signal the refile goes out after `trashSyncWindow`.
-// Neither wait is a guarantee; the repair below is what catches a failure.
-
-// Repair. When the settled index does not show an archive, the run looks
-// once more after Mail.app has had time to quarantine and re-sync: if the
-// message is in Trash again (a server copy, with a valid UID) and nowhere
-// in INBOX or All Mail, that copy is refiled once more. A repaired archive
-// is reported as HEALED, never OK, with what was done and any stale local
-// copy left in Recovered Messages.
+// Waiting does not fix that (#4 tried; measured 2026-12-01): Gmail often
+// pushes nothing to the idle Trash session for minutes, and delivers the
+// pending EXISTS only in the response to the next command — the COPY itself,
+// which it has already evaluated against the stale view (Blue Bottle, row
+// 51283: refile 27s after the copy, `* EXISTS 93` arrived with the bare OK,
+// and the EXPUNGE that followed deleted the message from Gmail). So:
 //
-// The repair never uploads the quarantined copy ("Recovered Messages" ->
-// All Mail), even when the index shows the message nowhere else. A copy
-// missing from the local index is not missing from Gmail: on 2026-12-01
-// (Starbucks, row 51292) Gmail answered the delete's COPY with a COPYUID
-// whose destination UID was 0 and moved nothing, so the message never left
-// INBOX on the server; Mail.app had already dropped its local INBOX/All Mail
-// row, quarantined its UID-less Trash/All Mail rows, and only put the
-// INBOX row back on a full All Mail re-sync about two minutes later — after
-// that version of the repair had uploaded the quarantined copy, leaving two
-// copies in Gmail. The quarantined copy is never the only copy that could
-// be lost (it stays in Recovered Messages), so it is reported and left for
-// mail_rescue_recovered once Gmail has been checked.
+//   • Before refiling, mail_archive asks Mail.app to synchronize the account.
+//     That re-selects Trash on a fresh connection, which sees the message,
+//     and Mail.app's later commands on Trash go out on it. The Trash
+//     mailbox's alleged_change_identifier (the HIGHESTMODSEQ Mail.app last
+//     synced Trash to) changes when that SELECT completes; the refile waits
+//     for that (about 3s), or `trashSyncWindow`.
+//   • The refile is a COPY, not a move: `duplicate` to All Mail. On Gmail,
+//     copying a message out of Trash into All Mail un-trashes it (Gmail
+//     itself expunges it from Trash), so a COPY that works is the whole
+//     archive — and a COPY Gmail ignores changes nothing on the server:
+//     Mail.app sends no STORE \Deleted / EXPUNGE after a duplicate, so the
+//     message simply stays in Trash. Whether it worked is visible at once:
+//     the new All Mail row carries the COPYUID's UID within a second, or it
+//     never gets one.
+//   • An ignored COPY leaves a UID-less local All Mail row (Mail.app later
+//     moves it into "Recovered Messages" as an invalid message; it is not a
+//     server copy). The run then synchronizes again and copies once more. An
+//     archive that only worked on the second COPY is reported as HEALED,
+//     naming the stale local row it left.
+//
+// Nothing is ever uploaded from "Recovered Messages": a message missing from
+// the local index is not missing from Gmail. On 2026-12-01 (Starbucks, row
+// 51292) Gmail answered the delete's COPY with a COPYUID whose destination
+// UID was 0 and moved nothing — the message never left INBOX — while
+// Mail.app's index briefly showed it nowhere; #4's repair uploaded the
+// quarantined copy and Gmail ended up with two.
 //
 // A UID is only a server acknowledgement when it is a real IMAP UID
 // (1 ... 2^32-2). Mail.app stores Gmail's "UID 0" as 4294967295 (-1 as an
@@ -409,7 +409,7 @@ func gmailArchiveActionScript(jobJSON json: String) -> String {
       }
       try {
         if (job.op === 'delete') Mail.delete(target);
-        else Mail.move(target, {to: dest});
+        else Mail.duplicate(target, {to: dest});   // COPY only: see the header
       } catch (e) {
         return 'ERR\\t' + e;
       }
@@ -447,31 +447,22 @@ struct GmailArchiveTiming {
     /// How long to keep retrying a refile Mail.app refused without acting
     /// (its scripting model can lag the index).
     var refileWindow: TimeInterval = 20
-    /// The refile never goes out sooner than this after the Trash copy got
-    /// its UID, even once Mail.app has re-synced Trash (the two failures
-    /// went out after 1.9s and 3.6s).
-    var refileMinDelay: TimeInterval = 4
-    /// Without a Trash re-sync, the refile goes out this long after the
-    /// Trash copy got its UID.
-    var trashSyncWindow: TimeInterval = 25
-    /// How long the repair waits, after the settle window, for the index to
-    /// show something it can act on and hold it for `healStableGap`.
-    var healWindow: TimeInterval = 60
-    var healStableGap: TimeInterval = 5
+    /// How long to wait, after asking Mail.app to synchronize, for Trash to
+    /// be re-selected (the Trash mark to change) before copying anyway.
+    var trashSyncWindow: TimeInterval = 30
+    /// How long a COPY gets to show its UID on the new All Mail row before it
+    /// counts as ignored by Gmail.
+    var copyWindow: TimeInterval = 10
+    /// COPY attempts in all (each after a fresh synchronize).
+    var copyAttempts: Int = 2
 }
 
-/// May the Trash copy be refiled now? `markAtArrival` is the Trash
-/// mailbox's alleged_change_identifier as read just before the observation
-/// that first showed the Trash copy with its UID; `markNow` is the current
-/// one. Ready once Mail.app has re-synced Trash since (the mark changed to a
-/// readable, non-zero value) and `refileMinDelay` has passed; after
-/// `trashSyncWindow` without a re-sync, the refile goes out anyway.
-func gmailArchiveTrashReady(markAtArrival: String?, markNow: String?, waited: TimeInterval,
-                            timing: GmailArchiveTiming) -> Bool {
-    if waited >= timing.trashSyncWindow { return true }
-    guard waited >= timing.refileMinDelay else { return false }
+/// Has Mail.app re-selected Trash since it was asked to synchronize?
+/// `markBefore` is the Trash mailbox's alleged_change_identifier read just
+/// before the request; ready once a readable, non-zero mark differs from it.
+func gmailArchiveTrashResynced(markBefore: String?, markNow: String?) -> Bool {
     guard let markNow = gmailArchiveValidMark(markNow) else { return false }
-    return markNow != markAtArrival
+    return markNow != markBefore
 }
 
 /// Everything the run touches, injectable so self-test can drive it.
@@ -482,27 +473,10 @@ struct GmailArchiveEnv {
     var refile: (_ trashID: Int64) -> GmailArchiveStep
     /// The Trash mailbox's alleged_change_identifier (nil when unreadable).
     var trashMark: () -> String? = { nil }
+    /// Ask Mail.app to synchronize the account (re-selects Trash).
+    var syncTrash: () -> Void = {}
     var now: () -> TimeInterval
     var sleep: (TimeInterval) -> Void
-}
-
-/// What the repair may do with a settled, non-archived state.
-enum GmailArchiveHealPlan: Equatable {
-    case none
-    /// A server copy is back in Trash (with a valid UID) and none in INBOX
-    /// or All Mail. (Gmail cannot hold one message in Trash and All Mail at
-    /// once, so a server-acknowledged Trash copy is where the message is.)
-    case refileAgain(Int64)
-}
-
-func gmailArchiveHealPlan(state: GmailArchiveState, watermark: Int64) -> GmailArchiveHealPlan {
-    guard let inbox = state.inbox, let allMail = state.allMail, let trash = state.trash,
-          let synced = state.synced, let elsewhere = state.elsewhere,
-          inbox.isEmpty, allMail.isEmpty, elsewhere.isEmpty else { return .none }
-    // Only a copy this run created (the precheck refused any Trash copy
-    // that was there before) is ever refiled again.
-    if trash.count == 1, trash[0] > watermark, synced.contains(trash[0]) { return .refileAgain(trash[0]) }
-    return .none
 }
 
 /// Is this messages.remote_id a real IMAP UID the server handed out?
@@ -519,17 +493,21 @@ func gmailArchiveValidMark(_ mark: String?) -> String? {
     return mark
 }
 
-/// Has a repair reached the target state? Exactly one All Mail copy created
-/// by this run that the server has acknowledged, nothing in INBOX or Trash.
-/// Copies of this run left in Recovered Messages are returned so they can
-/// be reported (they no longer hold the message's only copy).
-func gmailArchiveHealedOutcome(state: GmailArchiveState, watermark: Int64) -> (archived: Bool, strays: [Int64]) {
+/// After a second COPY: has the message reached the target state? Exactly
+/// one All Mail copy created by this run that the server acknowledged,
+/// ignoring the UID-less rows the ignored COPYs left (`phantoms`), nothing
+/// in INBOX or Trash. Returns the leftovers to report: phantom rows still in
+/// All Mail and copies of this run in Recovered Messages.
+func gmailArchiveRetriedOutcome(state: GmailArchiveState, watermark: Int64,
+                                phantoms: [Int64]) -> (archived: Bool, leftovers: [Int64]) {
     guard let inbox = state.inbox, let allMail = state.allMail, let trash = state.trash,
           let recovered = state.recovered, let synced = state.synced,
           let fresh = gmailArchiveNewCopies(allMail, watermark: watermark) else { return (false, []) }
-    let strays = recovered.filter { $0 > watermark }
-    let ok = inbox.isEmpty && trash.isEmpty && allMail.count == 1 && fresh.count == 1 && synced.contains(fresh[0])
-    return (ok, strays)
+    let real = fresh.filter { !phantoms.contains($0) }
+    let stale = allMail.filter { phantoms.contains($0) && !synced.contains($0) }
+    let ok = inbox.isEmpty && trash.isEmpty && real.count == 1 && synced.contains(real[0])
+        && allMail.count == real.count + stale.count
+    return (ok, stale + recovered.filter { $0 > watermark })
 }
 
 struct GmailArchiveResult: Equatable {
@@ -600,14 +578,12 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
     // Trash is the worse outcome — but such a run can no longer end in OK.
     var trashID: Int64?
     var state = before
-    var markAtArrival: String?
     let deleteReturned = env.now()
     while true {
-        let mark = env.trashMark()     // read before the look, so it predates the arrival it sees
         state = env.observe()
         if let fresh = gmailArchiveNewCopies(state.trash, watermark: watermark) {
             if fresh.count == 1, state.synced?.contains(fresh[0]) == true {
-                trashID = fresh[0]; markAtArrival = mark; break
+                trashID = fresh[0]; break
             }
             if fresh.count > 1 {
                 return GmailArchiveResult(status: .ambiguous, message: "after deleting from INBOX: several new Trash copies carry this fingerprint — nothing was refiled, check in Gmail \(state.summary)", stopBatch: true)
@@ -626,17 +602,9 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         return GmailArchiveResult(status: .unknown, message: "deleted from INBOX, but no new Trash copy was seen within \(Int(timing.arrivalWindow))s, so nothing was refiled — state unknown, check in Gmail before retrying \(state.summary)", stopBatch: true)
     }
 
-    // Wait for Mail.app's Trash session to know the message (see the header):
-    // a refile it issues before that is a silent no-op on Gmail.
-    let arrived = env.now()
-    while !gmailArchiveTrashReady(markAtArrival: markAtArrival, markNow: env.trashMark(),
-                                  waited: env.now() - arrived, timing: timing) {
-        env.sleep(timing.poll)
-    }
-
-    // Refile: drops the Trash label -> archived in All Mail. A refusal
-    // changed nothing (typically Mail.app's scripting model does not show
-    // the Trash row yet), so it is retried for refileWindow.
+    // Refile (see the header): synchronize so Trash is re-selected, then COPY
+    // the Trash row into All Mail; a COPY that does not get its UID was
+    // ignored by Gmail and changed nothing, so it is tried once more.
     func refileWithRetries(_ id: Int64) -> GmailArchiveStep {
         let started = env.now()
         var step = env.refile(id)
@@ -646,46 +614,96 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         }
         return step
     }
-    let refiled = refileWithRetries(trashID)
+    var refiled = GmailArchiveStep.notAttempted("no COPY was issued")
+    var phantoms: [Int64] = []
+    var copies = 0
+    var target = trashID
+    while copies < max(1, timing.copyAttempts) {
+        let markBefore = env.trashMark()
+        env.syncTrash()
+        let syncAsked = env.now()
+        while !gmailArchiveTrashResynced(markBefore: markBefore, markNow: env.trashMark()),
+              env.now() - syncAsked < timing.trashSyncWindow {
+            env.sleep(timing.poll)
+        }
+        copies += 1
+        refiled = refileWithRetries(target)
+        guard refiled == .done else { break }
+        // Did Gmail take it? The new All Mail row gets the COPYUID's UID at once.
+        let copied = env.now()
+        var taken = false
+        var look = env.observe()
+        while true {
+            if let fresh = gmailArchiveNewCopies(look.allMail, watermark: watermark), let synced = look.synced,
+               fresh.contains(where: { !phantoms.contains($0) && synced.contains($0) }) { taken = true; break }
+            if env.now() - copied >= timing.copyWindow { break }
+            env.sleep(timing.poll)
+            look = env.observe()
+        }
+        if taken { break }
+        // Ignored: whatever new All Mail row it made is local-only.
+        phantoms += (gmailArchiveNewCopies(look.allMail, watermark: watermark) ?? [])
+            .filter { !phantoms.contains($0) && look.synced?.contains($0) != true }
+        // The server copy must still be the one acknowledged Trash row of this run.
+        guard let trash = gmailArchiveNewCopies(look.trash, watermark: watermark), trash.count == 1,
+              look.synced?.contains(trash[0]) == true else { break }
+        target = trash[0]
+    }
 
-    // The refile settles asynchronously too, and the index passes through
-    // transient states (All Mail and Trash both listed). Poll until
-    // "archived" has held for stableGap, or the window runs out; a state
-    // first seen archived at the very end of the window gets stableGap more
-    // to confirm.
+    // The COPY settles asynchronously too (Gmail un-trashes the message and
+    // Mail.app drops its Trash row on the next Trash sync). Poll until the
+    // target state has held for stableGap, or the window runs out.
     let refileReturned = env.now()
     var observations: [(at: TimeInterval, state: GmailArchiveState)] = []
     func outcome() -> GmailArchiveVerdict {
-        gmailArchiveStableOutcome(deleted: deleted, refiled: refiled, watermark: watermark,
-                                  observations: observations, stableGap: timing.stableGap)
+        if !phantoms.isEmpty {
+            guard deleted == .done, refiled == .done, let last = observations.last,
+                  gmailArchiveRetriedOutcome(state: last.state, watermark: watermark, phantoms: phantoms).archived
+            else { return .unknown }
+            var since = last.at
+            for observation in observations.reversed() {
+                guard observation.state == last.state else { break }
+                since = observation.at
+            }
+            return last.at - since >= timing.stableGap ? .archived : .unknown
+        }
+        return gmailArchiveStableOutcome(deleted: deleted, refiled: refiled, watermark: watermark,
+                                         observations: observations, stableGap: timing.stableGap)
     }
     while true {
         let at = env.now() - refileReturned
         observations.append((at: at, state: env.observe()))
         if outcome() == .archived { break }
-        let seenArchived = gmailArchiveOutcome(deleted: deleted, refiled: refiled, watermark: watermark,
-                                               state: observations[observations.count - 1].state) == .archived
         // A refused refile changed nothing: one look is enough.
-        var limit = seenArchived ? timing.settleWindow + timing.stableGap + timing.poll : timing.settleWindow
+        var limit = timing.settleWindow + timing.stableGap + timing.poll
         if case .notAttempted = refiled { limit = 0 }
         if at >= limit { break }
         env.sleep(timing.poll)
     }
-    var final = observations[observations.count - 1].state
-    let verdict = outcome()
-    if verdict == .archived {
-        return GmailArchiveResult(status: .ok, message: "archived (INBOX label removed; refiled into All Mail)")
+    let final = observations[observations.count - 1].state
+    if outcome() == .archived {
+        if phantoms.isEmpty {
+            return GmailArchiveResult(status: .ok, message: "archived (INBOX label removed; copied out of Trash into All Mail)")
+        }
+        let leftovers = gmailArchiveRetriedOutcome(state: final, watermark: watermark, phantoms: phantoms).leftovers
+        var message = "archived, but only on COPY \(copies) of \(copies): Gmail ignored the first COPY from Trash (Mail.app's Trash session had not seen the message yet; nothing changed on the server), the next one worked. The index shows one server-confirmed copy in All Mail and none in INBOX or Trash \(final.summary)"
+        if !leftovers.isEmpty {
+            message += ". The ignored COPY left a local-only row (\(leftovers.map(String.init).joined(separator: ", "))) that Mail.app shows in All Mail or moves to \"Recovered Messages\"; it is not a server copy — delete it in Mail.app, do not rescue it"
+        }
+        return GmailArchiveResult(status: .healed, message: message, stopBatch: true)
     }
 
     var prefix = "after archive: "
     if case .indeterminate(let reason) = deleted {
         prefix = "the delete from INBOX failed or timed out (\(reason)); "
     } else if case .indeterminate(let reason) = refiled {
-        prefix = "the refile from Trash to All Mail failed or timed out (\(reason)); "
+        prefix = "the COPY from Trash to All Mail failed or timed out (\(reason)); "
     } else if case .notAttempted(let reason) = refiled {
-        prefix = "deleted from INBOX but the refile from Trash was refused (\(reason)); "
+        prefix = "deleted from INBOX but the COPY from Trash was refused (\(reason)); "
+    } else if !phantoms.isEmpty {
+        prefix = "Gmail ignored \(copies == 1 ? "the COPY" : "all \(copies) COPYs") from Trash to All Mail (no UID came back; nothing was deleted, the message should still be in Gmail's Trash); "
     }
-    if deleted != .done || refiled != .done {
+    if deleted != .done || refiled != .done || !phantoms.isEmpty {
         // An incomplete run is never judged better than what the index shows,
         // and never as success.
         let shown = gmailArchiveVerdict(final)
@@ -695,63 +713,8 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         let (status, message) = gmailArchiveFailure(shown, state: final, prefix: prefix)
         return GmailArchiveResult(status: status, message: message, stopBatch: true)
     }
-
-    // Repair (see the header). Mail.app quarantines and re-syncs on its own
-    // schedule, so act only on a state that has held for healStableGap.
-    let failedAs = final
-    var plan = GmailArchiveHealPlan.none
-    var lastChange = env.now()
-    let healStarted = env.now()
-    while env.now() - healStarted < timing.healWindow {
-        let look = env.observe()
-        if look != final { final = look; lastChange = env.now() }
-        if env.now() - lastChange >= timing.healStableGap {
-            plan = gmailArchiveHealPlan(state: final, watermark: watermark)
-            if plan != .none { break }
-        }
-        env.sleep(timing.poll)
-    }
-    let repair: String
-    let step: GmailArchiveStep
-    switch plan {
-    case .none:
-        let (status, message) = gmailArchiveFailure(gmailArchiveVerdict(final), state: final, prefix: prefix)
-        return GmailArchiveResult(status: status, message: message + " — no safe repair was possible; a message the local index shows nowhere may still be on Gmail (e.g. still in INBOX), so nothing was uploaded", stopBatch: true)
-    case .refileAgain(let id):
-        repair = "the message was back in Gmail's Trash, so it was refiled again (Trash row \(id))"
-        step = refileWithRetries(id)
-    }
-    let why = "Mail.app's refile from Trash did not reach Gmail \(failedAs.summary); "
-    guard step == .done else {
-        let shown = env.observe()
-        return GmailArchiveResult(status: shown == failedAs ? .error : .unknown,
-            message: why + "repair attempted: \(repair), but that call did not complete (\(step)) — not archived, check in Gmail \(shown.summary)", stopBatch: true)
-    }
-    let repaired = env.now()
-    var held: (since: TimeInterval, state: GmailArchiveState)?
-    while true {
-        let look = env.observe()
-        final = look
-        if gmailArchiveHealedOutcome(state: look, watermark: watermark).archived {
-            if held?.state != look { held = (env.now(), look) }
-            if env.now() - held!.since >= timing.stableGap { break }
-        } else {
-            held = nil
-        }
-        if env.now() - repaired >= timing.settleWindow + timing.stableGap { break }
-        env.sleep(timing.poll)
-    }
-    let healed = gmailArchiveHealedOutcome(state: final, watermark: watermark)
-    guard healed.archived, let held, env.now() - held.since >= timing.stableGap else {
-        let (status, message) = gmailArchiveFailure(gmailArchiveVerdict(final), state: final,
-                                                    prefix: why + "repair attempted: \(repair); after it: ")
-        return GmailArchiveResult(status: status == .ok ? .unknown : status, message: message, stopBatch: true)
-    }
-    var message = why + "repaired: \(repair). The index now shows one server-confirmed copy in All Mail and none in INBOX or Trash \(final.summary)"
-    if !healed.strays.isEmpty {
-        message += ". A stale local copy of it is still in \"Recovered Messages\" (row \(healed.strays.map(String.init).joined(separator: ", "))) — it duplicates the archived message; do not rescue it, delete it in Mail.app"
-    }
-    return GmailArchiveResult(status: .healed, message: message, stopBatch: true)
+    let (status, message) = gmailArchiveFailure(outcome(), state: final, prefix: prefix)
+    return GmailArchiveResult(status: status, message: message, stopBatch: true)
 }
 
 /// The real environment for one message: index reads through `store`,
@@ -781,6 +744,17 @@ func gmailArchiveLiveEnv(id: Int64, messageID: String, messageHash: Int64, dateS
         trashMark: {
             (try? store.db.query("SELECT alleged_change_identifier FROM mailboxes WHERE ROWID = ?", [.int(boxes.trash)]))?
                 .first?.first?.stringValue
+        },
+        syncTrash: {
+            _ = try? runJXA("""
+                function run() {
+                  const Mail = Application('Mail');
+                  const accts = Mail.accounts.whose({id: \(jsLiteral(boxes.accountUUID))});
+                  if (accts.length !== 1) return 'SKIP';
+                  Mail.synchronize({with: accts[0]});
+                  return 'DONE';
+                }
+                """, timeout: callTimeout)
         },
         now: { Date().timeIntervalSinceReferenceDate },
         sleep: { Thread.sleep(forTimeInterval: $0) })

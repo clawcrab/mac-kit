@@ -653,26 +653,25 @@ struct SelfTestCommand: ParsableCommand {
             var refiledIDs: [Int64]
             var deletes: Int
             var elapsed: TimeInterval
-            /// Seconds after the delete returned at which each refile was issued.
+            /// Seconds after the delete returned at which each COPY was issued.
             var refiledAt: [TimeInterval] = []
-            var rescuedIDs: [Int64] = []
+            /// Seconds after the delete returned at which each synchronize was asked for.
+            var syncedAt: [TimeInterval] = []
         }
-        /// When Mail.app's Trash session has re-synced: the Trash mark is "100"
-        /// until `trashSyncAt` seconds after the delete, then "200". Each
-        /// later refile / rescue bumps it again 1s after the call (Mail.app
-        /// re-selects Trash after acting).
+        /// The simulated clock. Mail.app re-selects Trash `syncLag` seconds
+        /// after each synchronize: the Trash mark is 100 + 10 per completed one.
         struct SimClock {
             var deletedAt: TimeInterval?
             var refiles: [TimeInterval] = []
-            var rescues: [TimeInterval] = []
+            var syncs: [TimeInterval] = []
         }
         func simulateFull(delete: GmailArchiveStep = .done, refile: GmailArchiveStep = .done, watermark: Int64? = 500,
-                          refileScript: (() -> GmailArchiveStep)? = nil, trashSyncAt: TimeInterval? = 3,
-                          rescue: GmailArchiveStep = .done, resyncAfterActions: Bool = true,
+                          refileScript: (() -> GmailArchiveStep)? = nil, syncWorks: Bool = true, syncLag: TimeInterval = 2,
+                          timing: GmailArchiveTiming = GmailArchiveTiming(),
                           world: @escaping (_ now: TimeInterval, _ times: SimClock) -> GmailArchiveState) -> ArchiveSim {
             var clock: TimeInterval = 0
             var times = SimClock()
-            var refiledIDs: [Int64] = [], rescuedIDs: [Int64] = []
+            var refiledIDs: [Int64] = []
             var deletes = 0
             let env = GmailArchiveEnv(
                 watermark: { watermark },
@@ -684,22 +683,17 @@ struct SelfTestCommand: ParsableCommand {
                     if step == .done { times.refiles.append(clock) }
                     return step
                 },
-                trashMark: {
-                    var mark = 100
-                    if let d = times.deletedAt, let at = trashSyncAt, clock - d >= at { mark = 200 }
-                    if resyncAfterActions {
-                        mark += 10 * (times.refiles + times.rescues).filter { clock - $0 >= 1 }.count
-                    }
-                    return String(mark)
-                },
+                trashMark: { String(100 + 10 * (syncWorks ? times.syncs.filter { clock - $0 >= syncLag }.count : 0)) },
+                syncTrash: { if syncWorks { times.syncs.append(clock) } },
                 now: { clock },
                 sleep: { clock += $0 })
-            let result = gmailArchiveRun(id: 500, env: env)
+            let result = gmailArchiveRun(id: 500, env: env, timing: timing)
+            let d = times.deletedAt ?? 0
             return ArchiveSim(result: result, refiledIDs: refiledIDs, deletes: deletes, elapsed: clock,
-                              refiledAt: times.refiles.map { $0 - (times.deletedAt ?? 0) }, rescuedIDs: rescuedIDs)
+                              refiledAt: times.refiles.map { $0 - d }, syncedAt: times.syncs.map { $0 - d })
         }
         /// The simple form: the world as a function of the time since the
-        /// delete and since the (latest) refile returned.
+        /// delete and since the (latest) COPY returned.
         func simulate(delete: GmailArchiveStep = .done, refile: GmailArchiveStep = .done, watermark: Int64? = 500,
                       refileScript: (() -> GmailArchiveStep)? = nil,
                       world: @escaping (_ sinceDelete: TimeInterval?, _ sinceRefile: TimeInterval?) -> GmailArchiveState) -> ArchiveSim {
@@ -709,7 +703,7 @@ struct SelfTestCommand: ParsableCommand {
         }
         let inInbox = gs([500], [500], [])
         // Mail.app writes the index late: the Trash copy shows up 2s after the
-        // delete, the refile 3s after the move (passing through All Mail + Trash).
+        // delete, the COPY 3s after it is issued (passing through All Mail + Trash).
         func healthy(_ sinceDelete: TimeInterval?, _ sinceRefile: TimeInterval?) -> GmailArchiveState {
             if let sinceRefile {
                 if sinceRefile < 2 { return gs([], [], [501]) }
@@ -720,100 +714,82 @@ struct SelfTestCommand: ParsableCommand {
             return inInbox
         }
         let good = simulate(world: healthy)
-        t.equal(good.result.status, .ok, "run: delete, Trash arrival, refile, settled index is OK (\(good.result.message))")
-        t.equal(good.refiledIDs, [501], "run: the refile moves exactly this run's Trash copy")
-        t.check(good.elapsed >= 11 && good.elapsed <= 12,
-                "run: a healthy archive refiles once Trash has re-synced (4s after the arrival) and ends once the state has held 2s (took \(good.elapsed)s)")
-        t.check(good.refiledAt.first.map { $0 >= 6 } ?? false,
-                "run: the refile waits refileMinDelay after the Trash copy arrived (went out at \(good.refiledAt)s)")
+        t.equal(good.result.status, .ok, "run: delete, Trash arrival, synchronize, COPY, settled index is OK (\(good.result.message))")
+        t.equal(good.refiledIDs, [501], "run: the COPY takes exactly this run's Trash copy")
+        t.check(good.elapsed >= 8 && good.elapsed <= 10,
+                "run: a healthy archive copies once Trash is re-selected and ends once the state has held 2s (took \(good.elapsed)s)")
+        t.check(good.syncedAt.count == 1 && good.refiledAt.count == 1 && good.syncedAt[0] >= 2
+                    && good.refiledAt[0] >= good.syncedAt[0] + 2,
+                "run: Mail.app is asked to synchronize after the Trash arrival, and the COPY waits for Trash to be re-selected (sync \(good.syncedAt), COPY \(good.refiledAt))")
 
-        // MARK: the 2026-11-28/29 race: refile before Mail.app's Trash session knew the message
+        // MARK: the stale Trash session (2026-11-28/29, 2026-12-01 Blue Bottle)
         //
-        // Gmail ignores a UID COPY for a UID the Trash session has not been told
-        // about: Mail.app makes a UID-less All Mail row, quarantines it ~11s
-        // later, and its Trash re-sync shows the server copy still in Trash.
-        func gmailRace(trashSyncAt: TimeInterval) -> (TimeInterval, SimClock) -> GmailArchiveState {
+        // Gmail ignores a COPY the Trash session was not told about: the new All
+        // Mail row never gets a UID, Mail.app quarantines it ~11s later, and the
+        // message stays in Gmail's Trash (a COPY never deletes anything). A COPY
+        // after a completed synchronize (Trash re-selected) works.
+        func staleTrash(firstCopyIgnored: Bool = false, allIgnored: Bool = false) -> (TimeInterval, SimClock) -> GmailArchiveState {
             { now, times in
                 guard let d = times.deletedAt else { return inInbox }
-                let sinceDelete = now - d
-                guard let first = times.refiles.first else {
-                    return sinceDelete < 2 ? gs([], [500], []) : gs([], [], [501])
+                guard !times.refiles.isEmpty else { return now - d < 2 ? gs([], [500], []) : gs([], [], [501]) }
+                func works(_ i: Int) -> Bool {
+                    if allIgnored || (firstCopyIgnored && i == 0) { return false }
+                    let at = times.refiles[i]
+                    return times.syncs.contains { $0 >= d + 2 && at - $0 >= 2 }   // re-selected after the arrival
                 }
-                let sessionKnew = first - d >= trashSyncAt
-                if sessionKnew { return healthy(sinceDelete, now - first) }
-                if times.refiles.count >= 2, let second = times.refiles.last {   // refiled again from Trash row 504
-                    let since = now - second
-                    return since < 2 ? gs([], [], [504], [503]) : gs([], [505], [], [503])
+                var phantoms: [Int64] = [], recovered: [Int64] = []
+                for i in times.refiles.indices where !works(i) {
+                    let since = now - times.refiles[i]
+                    if since < 11 { phantoms.append(502 + Int64(i)) } else { recovered.append(510 + Int64(i)) }
                 }
-                let sinceRefile = now - first
-                if sinceRefile < 11 { return gs([], [502], [], local: [502]) }   // "Locally added 1 messages (no UIDPlus)"
-                if sinceRefile < 20 { return gs([], [], [], [503]) }               // quarantined
-                return gs([], [], [504], [503])                                     // Trash re-synced: still on Gmail in Trash
+                if let i = times.refiles.indices.first(where: works) {
+                    let since = now - times.refiles[i]
+                    let real: Int64 = 520
+                    let trash: [Int64] = since < 1 ? [501] : []
+                    return GmailArchiveState(inbox: [], allMail: (phantoms + [real]).sorted(), trash: trash,
+                                             recovered: recovered, synced: [real] + trash)
+                }
+                return GmailArchiveState(inbox: [], allMail: phantoms, trash: [501], recovered: recovered, synced: [501])
             }
         }
-        // Trash session catches up 7s after the delete (5s after the copy reached Trash).
-        let raceGated = simulateFull(trashSyncAt: 7, world: gmailRace(trashSyncAt: 7))
-        t.equal(raceGated.result.status, .ok,
-                "run: the refile waits until Mail.app has re-synced Trash, so Gmail sees it and the archive is OK (\(raceGated.result.message))")
-        t.check(raceGated.refiledAt.first.map { $0 >= 7 } ?? false,
-                "run: no refile before the Trash mark changed (refiled at \(raceGated.refiledAt)s, Trash re-synced at 7s)")
-        t.equal(raceGated.refiledIDs, [501], "run: one refile when the Trash session was ready")
-        // Trash never re-syncs: the refile goes out after trashSyncWindow anyway.
-        let raceNoSync = simulateFull(trashSyncAt: nil, resyncAfterActions: false, world: gmailRace(trashSyncAt: 1000))
-        t.check(raceNoSync.refiledAt.first.map { $0 >= 2 + GmailArchiveTiming().trashSyncWindow } ?? false,
-                "run: with no Trash re-sync the refile still waits trashSyncWindow (\(raceNoSync.refiledAt)s)")
-        t.check(raceNoSync.result.status != .ok,
-                "run: a refile Gmail ignored is never OK (\(raceNoSync.result.status.rawValue))")
+        let fresh = simulateFull(world: staleTrash())
+        t.equal(fresh.result.status, .ok, "stale Trash: synchronize first, then one COPY works: OK (\(fresh.result.message))")
+        t.equal(fresh.refiledIDs, [501], "stale Trash: one COPY")
+        // Without the synchronize (Mail.app's Trash session never re-selects) the COPY is ignored.
+        let noSync = simulateFull(syncWorks: false, world: staleTrash())
+        t.check(noSync.result.status != .ok && noSync.result.status != .healed,
+                "stale Trash: when Trash is never re-selected every COPY is ignored, never OK (\(noSync.result.status.rawValue))")
+        t.check(noSync.refiledAt.first.map { $0 >= 2 + GmailArchiveTiming().trashSyncWindow } ?? false,
+                "stale Trash: without a re-select the COPY still waits trashSyncWindow (\(noSync.refiledAt)s)")
+        t.check(noSync.result.message.contains("nothing was deleted") && noSync.result.message.contains("Trash"),
+                "stale Trash: ...and says the message is still in Gmail's Trash, nothing deleted (\(noSync.result.message))")
+        // The first COPY is ignored even after the synchronize; the second works.
+        let secondWorks = simulateFull(world: staleTrash(firstCopyIgnored: true))
+        t.equal(secondWorks.result.status, .healed,
+                "stale Trash: archived only by the second COPY is HEALED, not OK (\(secondWorks.result.message))")
+        t.equal(secondWorks.refiledIDs, [501, 501], "stale Trash: the second COPY takes the same Trash row")
+        t.equal(secondWorks.syncedAt.count, 2, "stale Trash: each COPY follows its own synchronize")
+        t.check(secondWorks.result.message.contains("local-only")
+                    && (secondWorks.result.message.contains("502") || secondWorks.result.message.contains("510")),
+                "stale Trash: the ignored COPY's local-only row is named, as not a server copy")
+        t.check(secondWorks.result.stopBatch, "stale Trash: a HEALED archive stops the rest of the batch")
+        let allIgnored = simulateFull(world: staleTrash(allIgnored: true))
+        t.equal(allIgnored.result.status, .error, "stale Trash: every COPY ignored is an ERROR")
+        t.equal(allIgnored.refiledIDs, [501, 501], "stale Trash: no more than copyAttempts COPYs")
+        t.check(allIgnored.result.message.contains("still be in Gmail's Trash"),
+                "stale Trash: ...saying where the message is (\(allIgnored.result.message))")
+        // The refile is a COPY: an ignored one cannot delete the message from Gmail.
+        let actionScript0 = gmailArchiveActionScript(jobJSON: "{}")
+        t.check(actionScript0.contains("Mail.duplicate(target, {to: dest})") && !actionScript0.contains("Mail.move("),
+                "refile: Trash -> All Mail is a duplicate (COPY, no EXPUNGE), never a move")
+        t.check(!gmailArchiveTrashResynced(markBefore: "100", markNow: "100")
+                    && !gmailArchiveTrashResynced(markBefore: "100", markNow: "0")
+                    && !gmailArchiveTrashResynced(markBefore: "100", markNow: nil)
+                    && !gmailArchiveTrashResynced(markBefore: "100", markNow: "")
+                    && gmailArchiveTrashResynced(markBefore: "100", markNow: "110")
+                    && gmailArchiveTrashResynced(markBefore: nil, markNow: "110"),
+                "sync: Trash counts as re-selected once a readable, non-zero mark differs from the one before")
 
-        // MARK: repair
-        //
-        // Force the race (the Trash session never knew the message before the
-        // first refile) to exercise what happens after it.
-        let gateOff = { () -> GmailArchiveTiming in
-            var timing = GmailArchiveTiming(); timing.trashSyncWindow = 0; return timing }()
-        func simulateRepair(resync: Bool = true,
-                            mark: ((TimeInterval, SimClock) -> String?)? = nil,
-                            world: @escaping (TimeInterval, SimClock) -> GmailArchiveState) -> ArchiveSim {
-            var clock: TimeInterval = 0
-            var times = SimClock()
-            var refiledIDs: [Int64] = [], rescuedIDs: [Int64] = []
-            let env = GmailArchiveEnv(
-                watermark: { 500 },
-                observe: { world(clock, times) },
-                delete: { times.deletedAt = clock; return .done },
-                refile: { id in refiledIDs.append(id); times.refiles.append(clock); return .done },
-                trashMark: {
-                    if let mark { return mark(clock, times) }
-                    return String(100 + (resync ? 10 * (times.refiles + times.rescues).filter { clock - $0 >= 1 }.count : 0))
-                },
-                now: { clock },
-                sleep: { clock += $0 })
-            let result = gmailArchiveRun(id: 500, env: env, timing: gateOff)
-            return ArchiveSim(result: result, refiledIDs: refiledIDs, deletes: 1, elapsed: clock,
-                              refiledAt: times.refiles, rescuedIDs: rescuedIDs)
-        }
-        // 2026-11-29 (Domino's): the server copy stayed in Trash.
-        let backInTrash = simulateRepair(world: gmailRace(trashSyncAt: 1000))
-        t.equal(backInTrash.result.status, .healed,
-                "repair: back in Trash after a refile Gmail ignored -> refiled again, HEALED (\(backInTrash.result.message))")
-        t.equal(backInTrash.refiledIDs, [501, 504], "repair: the second refile moves the re-synced Trash row")
-        t.check(backInTrash.result.message.contains("Recovered Messages") && backInTrash.result.message.contains("503"),
-                "repair: the stale quarantined copy left behind is named in the result")
-        t.check(backInTrash.result.stopBatch, "repair: a repaired archive stops the rest of the batch")
-        // 2026-11-28 (Nordstrom): the index shows the message only in Recovered
-        // Messages. That is not proof Gmail lacks it, so nothing is uploaded.
-        func onlyInRecovered(_ now: TimeInterval, _ times: SimClock) -> GmailArchiveState {
-            guard let d = times.deletedAt else { return inInbox }
-            guard let first = times.refiles.first else { return now - d < 2 ? gs([], [500], []) : gs([], [], [501]) }
-            return now - first < 11 ? gs([], [502], [], local: [502]) : gs([], [], [], [503])
-        }
-        let onlyQuarantined = simulateRepair(world: onlyInRecovered)
-        t.equal(onlyQuarantined.result.status, .error,
-                "repair: shown only in Recovered Messages is an ERROR, not repaired (\(onlyQuarantined.result.message))")
-        t.check(onlyQuarantined.result.message.contains("Recovered Messages")
-                    && onlyQuarantined.result.message.contains("nothing was uploaded"),
-                "repair: ...naming the quarantine and saying nothing was uploaded")
-        t.equal(onlyQuarantined.refiledIDs, [501], "repair: no second refile when nothing is in Trash")
         // 2026-12-01 (Starbucks): Gmail gave the delete's copy UID 0 and moved
         // nothing; Mail.app dropped its INBOX row, quarantined the rest, and only
         // a full re-sync ~2 min later brought the INBOX row back.
@@ -825,29 +801,9 @@ struct SelfTestCommand: ParsableCommand {
             if since < 110 { return gs([], [], [], [503]) }
             return gs([510], [510], [], [503])                          // the INBOX row is back
         }
-        t.equal(uidZero.refiledIDs, [], "uid 0: a Trash copy without a real UID is never refiled")
+        t.equal(uidZero.refiledIDs, [], "uid 0: a Trash copy without a real UID is never copied")
         t.check(uidZero.result.status != .ok && uidZero.result.status != .healed && uidZero.result.stopBatch,
                 "uid 0: not OK, not HEALED, and the batch stops (\(uidZero.result.status.rawValue): \(uidZero.result.message))")
-        t.equal(gmailArchiveHealPlan(state: gs([], [], [], [503]), watermark: 500), .none,
-                "repair: a quarantined copy alone is never acted on")
-        t.equal(gmailArchiveHealPlan(state: gs([], [], [480], [503]), watermark: 500), .none,
-                "repair: a Trash row older than the run is never refiled")
-        t.equal(gmailArchiveHealPlan(state: gs([], [], [504], [503]), watermark: 500), .refileAgain(504),
-                "repair: this run's server copy back in Trash is refiled again")
-        t.equal(gmailArchiveHealPlan(state: gs([], [], [504], [503], local: [504]), watermark: 500), .none,
-                "repair: a Trash copy without a real UID is not refiled again")
-        t.equal(gmailArchiveHealPlan(state: gs([504], [504], [504]), watermark: 500), .none,
-                "repair: nothing is refiled while the index shows it in INBOX")
-        var spam = gs([], [], [504], [503]); spam.elsewhere = [508]
-        t.equal(gmailArchiveHealPlan(state: spam, watermark: 500), .none,
-                "repair: nothing is refiled while a copy sits in another Gmail mailbox")
-        t.check(gmailArchiveTrashReady(markAtArrival: "100", markNow: "100", waited: 10, timing: GmailArchiveTiming()) == false
-                    && gmailArchiveTrashReady(markAtArrival: "100", markNow: "200", waited: 1, timing: GmailArchiveTiming()) == false
-                    && gmailArchiveTrashReady(markAtArrival: "100", markNow: "200", waited: 4, timing: GmailArchiveTiming())
-                    && gmailArchiveTrashReady(markAtArrival: "100", markNow: "0", waited: 10, timing: GmailArchiveTiming()) == false
-                    && gmailArchiveTrashReady(markAtArrival: "100", markNow: "100", waited: 24, timing: GmailArchiveTiming()) == false
-                    && gmailArchiveTrashReady(markAtArrival: nil, markNow: nil, waited: 25, timing: GmailArchiveTiming()),
-                "gate: ready only after the Trash mark changed and the minimum delay passed, or after the window")
 
         // The 2026-11-27 false OK: the refile shows a clean local archive for
         // 15s — a new All Mail row the server never acknowledges — and then
