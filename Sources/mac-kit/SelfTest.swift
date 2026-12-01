@@ -819,6 +819,30 @@ struct SelfTestCommand: ParsableCommand {
         }
         t.check(extraStray.result.status != .ok && extraStray.result.status != .healed,
                 "stale Trash: two quarantined rows after one ignored COPY is neither OK nor HEALED (\(extraStray.result.status.rawValue))")
+        // The first COPY landed but its UID shows up only after the second COPY's
+        // window; the second (made while the index still listed the Trash row)
+        // was ignored and left one local-only row. One leftover is HEALED; a
+        // second one is more than the one COPY that did not land can explain.
+        func veryLateAck(extraStray: Bool) -> (TimeInterval, SimClock) -> GmailArchiveState {
+            { now, times in
+                guard let d = times.deletedAt else { return inInbox }
+                guard let first = times.refiles.first else { return now - d < 2 ? gs([], [500], []) : gs([], [], [501]) }
+                let acked = now - first >= 30
+                var allMail: [Int64] = [520], recovered: [Int64] = []
+                if times.refiles.count >= 2 {
+                    if now - times.refiles[1] < 11 { allMail.append(530) } else { recovered.append(531) }
+                    if extraStray && now - times.refiles[1] >= 11 { recovered.append(532) }
+                }
+                return GmailArchiveState(inbox: [], allMail: allMail, trash: acked ? [] : [501], recovered: recovered,
+                                         synced: acked ? [520] : [501])
+            }
+        }
+        let lateOne = simulateFull(world: veryLateAck(extraStray: false))
+        t.equal(lateOne.refiledIDs, [501, 501], "very late ack: two COPYs were made")
+        t.equal(lateOne.result.status, .healed, "very late ack: one leftover row is HEALED (\(lateOne.result.message))")
+        let lateTwo = simulateFull(world: veryLateAck(extraStray: true))
+        t.check(lateTwo.result.status != .ok && lateTwo.result.status != .healed,
+                "very late ack: two leftover rows after one COPY that did not land are neither OK nor HEALED (\(lateTwo.result.status.rawValue))")
         // The refile is a COPY: an ignored one cannot delete the message from Gmail.
         let actionScript0 = gmailArchiveActionScript(jobJSON: "{}")
         t.check(actionScript0.contains("Mail.duplicate(target, {to: dest})") && !actionScript0.contains("Mail.move("),
