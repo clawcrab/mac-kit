@@ -1172,6 +1172,9 @@ func mailArchiveScript(jobsJSON json: String) -> String {
 /// identified, or the run timed out) are neither success nor a known failure.
 enum MailArchiveStatus: String {
     case ok = "OK", error = "ERROR", ambiguous = "AMBIGUOUS", unknown = "UNKNOWN"
+    /// Gmail only: the archive failed and was repaired (see MailArchiveGmail.swift).
+    /// The message is in All Mail, but this is reported apart from OK.
+    case healed = "HEALED"
 
     /// Status token on a line from the archive script.
     init(token: String) {
@@ -1284,7 +1287,32 @@ func mailArchiveText(ids requested: [Int64]) throws -> String {
         }
     }
 
-    if !jobs.isEmpty {
+    // Gmail: one message at a time, each judged from the index. Once a
+    // message has been deleted from INBOX without ending in a confirmed
+    // archive, the rest of the batch is not attempted — whatever went wrong
+    // (Mail.app stuck, Gmail not answering) would strand those in Trash too.
+    var stoppedAt: Int64?
+    for job in gmailJobs {
+        if let stoppedAt {
+            results[job.id] = Outcome(id: job.id, status: .unknown,
+                message: "not attempted: message \(stoppedAt), earlier in this batch, was taken out of INBOX without a clean, confirmed archive — nothing was changed for this message")
+            continue
+        }
+        let env = gmailArchiveLiveEnv(id: job.id, messageID: job.mid, messageHash: job.hash, dateSent: job.ds,
+                                      store: store, boxes: job.boxes)
+        let result = gmailArchiveRun(id: job.id, env: env)
+        results[job.id] = Outcome(id: job.id, status: result.status, message: result.message)
+        if result.stopBatch { stoppedAt = job.id }
+    }
+
+    // Standard IMAP jobs run after the Gmail ones, so a Gmail message that
+    // stops the batch also keeps these from being attempted.
+    if let stoppedAt, !jobs.isEmpty {
+        for job in jobs {
+            results[job.id] = Outcome(id: job.id, status: .unknown,
+                message: "not attempted: message \(stoppedAt), earlier in this batch, was taken out of INBOX without a clean, confirmed archive — nothing was changed for this message")
+        }
+    } else if !jobs.isEmpty {
         let payload = jobs.map {
             ["id": String($0.id), "mid": $0.mid, "account": $0.account, "target": $0.target] as [String: Any]
         }
@@ -1315,29 +1343,13 @@ func mailArchiveText(ids requested: [Int64]) throws -> String {
         }
     }
 
-    // Gmail: one message at a time, each judged from the index. Once a
-    // message has been deleted from INBOX without ending in a confirmed
-    // archive, the rest of the batch is not attempted — whatever went wrong
-    // (Mail.app stuck, Gmail not answering) would strand those in Trash too.
-    var stoppedAt: Int64?
-    for job in gmailJobs {
-        if let stoppedAt {
-            results[job.id] = Outcome(id: job.id, status: .unknown,
-                message: "not attempted: message \(stoppedAt), earlier in this batch, was taken out of INBOX but its archive could not be confirmed — nothing was changed for this message")
-            continue
-        }
-        let env = gmailArchiveLiveEnv(id: job.id, messageID: job.mid, messageHash: job.hash, dateSent: job.ds,
-                                      store: store, boxes: job.boxes)
-        let result = gmailArchiveRun(id: job.id, env: env)
-        results[job.id] = Outcome(id: job.id, status: result.status, message: result.message)
-        if result.stopBatch { stoppedAt = job.id }
-    }
-
     let ordered = ids.map { results[$0] ?? Outcome(id: $0, status: .unknown, message: "no result") }
     let okCount = ordered.filter { $0.status == .ok }.count
     var header = "Archived \(okCount) of \(ids.count) message(s)"
     let ambiguous = ordered.filter { $0.status == .ambiguous }.count
     let unknown = ordered.filter { $0.status == .unknown }.count
+    let healed = ordered.filter { $0.status == .healed }.count
+    if healed > 0 { header += ", \(healed) archived only after a repair (HEALED)" }
     if ambiguous > 0 { header += ", \(ambiguous) ambiguous" }
     if unknown > 0 { header += ", \(unknown) unknown" }
     var lines = [header + ":"]
