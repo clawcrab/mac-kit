@@ -690,9 +690,11 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
     var lastChange = env.now()
     let healStarted = env.now()
     while env.now() - healStarted < timing.healWindow {
+        // Mark first: a look taken after it can only be newer than the sync
+        // the mark proves, never older.
+        let mark = env.trashMark()
         let look = env.observe()
         if look != final { final = look; lastChange = env.now() }
-        let mark = env.trashMark()
         let resynced = markAfterRefile != nil && gmailArchiveValidMark(mark) != nil && mark != markAfterRefile
         if env.now() - lastChange >= timing.healStableGap {
             plan = gmailArchiveHealPlan(state: final, watermark: watermark, trashResynced: resynced)
