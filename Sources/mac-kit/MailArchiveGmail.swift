@@ -733,8 +733,18 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
 
 /// The real environment for one message: index reads through `store`,
 /// actions through osascript.
+/// How long one Mail.app call (delete, refile COPY, synchronize) may run
+/// before osascript is killed and the step counts as indeterminate. An
+/// indeterminate step makes the whole message UNKNOWN even when the index
+/// later shows it archived, so this has to cover a slow-but-successful call.
+/// 30s did not: in two daily sweeps, two calls each ran past 30s, the
+/// messages still ended up in All Mail, and each was reported UNKNOWN (which
+/// also stops the batch).
+let gmailArchiveCallTimeout: TimeInterval = 75
+
 func gmailArchiveLiveEnv(id: Int64, messageID: String, messageHash: Int64, dateSent: Int64,
-                         store: MailStore, boxes: GmailArchiveBoxes, callTimeout: TimeInterval = 30) -> GmailArchiveEnv {
+                         store: MailStore, boxes: GmailArchiveBoxes,
+                         callTimeout: TimeInterval = gmailArchiveCallTimeout) -> GmailArchiveEnv {
     func act(_ op: String, id target: Int64, src: String, dest: String? = nil, check: String? = nil) -> GmailArchiveStep {
         var job: [String: Any] = ["op": op, "id": target, "mid": messageID, "ds": dateSent,
                                   "accountId": boxes.accountUUID, "srcPath": src]

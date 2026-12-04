@@ -25,6 +25,9 @@ struct SelfTestCommand: ParsableCommand {
 
         // MARK: sha256Hex (the notes revision hash)
 
+        // A slow-but-successful Mail.app COPY must not be cut off and reported
+        // UNKNOWN: 30s did that in daily sweeps.
+        t.equal(gmailArchiveCallTimeout >= 60, true, "gmail archive: one Mail.app call may run at least 60s")
         t.equal(sha256Hex(""),
                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 "sha256Hex empty string")
