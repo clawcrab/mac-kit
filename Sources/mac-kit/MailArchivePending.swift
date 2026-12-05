@@ -60,7 +60,10 @@ import Foundation
 // unless the index still shows a Trash row for it or cannot be read.
 //
 // The file is shared by every mac-kit process: each change holds an exclusive
-// lock on a sibling .lock file for its whole read-modify-write.
+// lock on a sibling .lock file for its whole read-modify-write, a record is
+// never written over (a second archive of a message whose record is still
+// there is refused before it deletes anything), and a decision made on a
+// record is only ever applied to that very record.
 
 /// One archive whose delete was (or was about to be) issued and whose
 /// confirmation has not been seen.
@@ -86,6 +89,12 @@ struct GmailArchivePendingRecord: Codable, Equatable {
 
     func sameMessage(as other: GmailArchivePendingRecord) -> Bool {
         accountUUID == other.accountUUID && messageHash == other.messageHash && dateSent == other.dateSent
+    }
+
+    /// The very record `other` was read as (not a newer one for the same
+    /// message): what a decision made on `other` may be applied to.
+    func sameRecord(as other: GmailArchivePendingRecord) -> Bool {
+        sameMessage(as: other) && recordedAt == other.recordedAt && watermark == other.watermark
     }
 }
 
@@ -138,49 +147,75 @@ struct GmailArchivePendingStore {
         return try body()
     }
 
-    /// Add a record, replacing an older one for the same message.
-    func add(_ record: GmailArchivePendingRecord) throws {
+    /// Add a record. Returns the record already there for the same message
+    /// instead — and adds nothing — when there is one: an unfinished archive
+    /// is never written over (its delete may still be on its way).
+    func add(_ record: GmailArchivePendingRecord) throws -> GmailArchivePendingRecord? {
         try locked {
-            var records = try load().filter { !$0.sameMessage(as: record) }
+            var records = try load()
+            if let existing = records.first(where: { $0.sameMessage(as: record) }) { return existing }
             records.append(record)
             try save(records)
+            return nil
         }
     }
 
-    /// Remove the record for this message, if there is one.
+    /// Remove exactly this record (not a newer one for the same message).
+    /// A record that is no longer there is not an error.
     func remove(_ record: GmailArchivePendingRecord) throws {
         try locked {
             let records = try load()
-            let kept = records.filter { !$0.sameMessage(as: record) }
+            let kept = records.filter { !$0.sameRecord(as: record) }
             if kept.count != records.count { try save(kept) }
         }
     }
 
-    /// Change the record for this message in place, if there is one.
-    func update(_ record: GmailArchivePendingRecord, _ change: (inout GmailArchivePendingRecord) -> Void) throws {
+    /// Change exactly this record in place. False when it is no longer there.
+    @discardableResult
+    func update(_ record: GmailArchivePendingRecord, _ change: (inout GmailArchivePendingRecord) -> Void) throws -> Bool {
         try locked {
             var records = try load()
-            guard let index = records.firstIndex(where: { $0.sameMessage(as: record) }) else { return }
+            guard let index = records.firstIndex(where: { $0.sameRecord(as: record) }) else { return false }
             change(&records[index])
             try save(records)
+            return true
         }
     }
 }
 
 /// The record-keeping a run does around its delete (GmailArchiveEnv's
-/// `recordPending` / `clearPending`), on `store`.
+/// `recordPending` / `clearPending` / `notePendingTrashUID`), on `store`.
+/// `record` returns nil when the record is on disk, else why not — including
+/// that an earlier archive of the same message is still unfinished. `clear`
+/// and `noteTrashUID` act on the record this run wrote, and only on it.
 func gmailArchivePendingHooks(store: GmailArchivePendingStore, originalID: Int64, messageID: String,
                               messageHash: Int64, dateSent: Int64, accountUUID: String,
                               now: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 })
-    -> (record: (Int64) -> Bool, clear: () -> Bool, noteTrashUID: (Int64) -> Void) {
-    func make(_ watermark: Int64) -> GmailArchivePendingRecord {
-        GmailArchivePendingRecord(originalID: originalID, messageID: messageID, messageHash: messageHash,
-                                  dateSent: dateSent, accountUUID: accountUUID, watermark: watermark,
-                                  recordedAt: now())
-    }
-    return (record: { watermark in (try? store.add(make(watermark))) != nil },
-            clear: { (try? store.remove(make(0))) != nil },
-            noteTrashUID: { uid in try? store.update(make(0)) { $0.trashUID = uid } })
+    -> (record: (Int64) -> String?, clear: () -> Bool, noteTrashUID: (Int64) -> Bool) {
+    var written: GmailArchivePendingRecord?
+    return (
+        record: { watermark in
+            let record = GmailArchivePendingRecord(originalID: originalID, messageID: messageID, messageHash: messageHash,
+                                                   dateSent: dateSent, accountUUID: accountUUID, watermark: watermark,
+                                                   recordedAt: now())
+            do {
+                if let existing = try store.add(record) {
+                    return "an earlier archive of this message (recorded \(Int(now() - existing.recordedAt))s ago, as message \(existing.originalID)) is still unfinished, and its delete may yet reach Gmail; mail_archive goes through unfinished archives at the start of every call and drops this one once the message has been back in INBOX for \(Int(gmailArchivePendingInboxGrace / 60)) minutes"
+                }
+                written = record
+                return nil
+            } catch {
+                return "could not write the unfinished-archive record \(store.url.path) (\(error)), and without it a message left in Trash would never be picked up again"
+            }
+        },
+        clear: {
+            guard let record = written else { return true }
+            return (try? store.remove(record)) != nil
+        },
+        noteTrashUID: { uid in
+            guard let record = written else { return false }
+            return (try? store.update(record) { $0.trashUID = uid }) == true
+        })
 }
 
 /// What to do about one record, given where the index shows its message now.
@@ -252,8 +287,10 @@ struct GmailArchiveResumeResult: Equatable {
 
 /// Look at one record and, when its message sits in Trash waiting, finish the
 /// archive. `env` is the message's environment (its delete is never called).
+/// `pin` writes a Trash UID into the stored record (false when that failed).
 func gmailArchiveResume(record: GmailArchivePendingRecord, env: GmailArchiveEnv, now: TimeInterval,
-                        timing: GmailArchiveTiming = GmailArchiveTiming()) -> GmailArchiveResumeResult {
+                        timing: GmailArchiveTiming = GmailArchiveTiming(),
+                        pin: (_ trashUID: Int64) -> Bool) -> GmailArchiveResumeResult {
     let state = env.observe()
     switch gmailArchiveResumePlan(state: state, watermark: record.watermark, trashUID: record.trashUID,
                                   age: now - record.recordedAt, uidOfRow: env.rowUID) {
@@ -262,13 +299,22 @@ func gmailArchiveResume(record: GmailArchivePendingRecord, env: GmailArchiveEnv,
     case .keep(let reason):
         // Given up on with age — but not while the index still shows a
         // Trash row for it, or cannot say.
-        if now - record.recordedAt > gmailArchivePendingMaxAge, state.trash == [] {
+        if now - record.recordedAt > gmailArchivePendingMaxAge, state.trash == [], state.inbox != nil,
+           state.allMail != nil, state.recovered != nil, state.synced != nil, state.elsewhere != nil {
             return GmailArchiveResumeResult(status: nil, message: "\(reason), and the record is \(Int(gmailArchivePendingMaxAge / 86400)) days old, past Gmail's Trash retention — giving up on it \(state.summary)", drop: true, expired: true)
         }
         return GmailArchiveResumeResult(status: nil, message: "\(reason) — left as it is, will look again on the next mail_archive call; check in Gmail (INBOX and Trash) if this persists \(state.summary)", drop: false)
     case .refile(let trashID):
         if record.attempts >= gmailArchiveResumeMaxAttempts {
             return GmailArchiveResumeResult(status: nil, message: "still in Trash (row \(trashID)) after \(record.attempts) attempts to copy it into All Mail — no longer retried; move it out of Gmail's Trash by hand \(state.summary)", drop: false)
+        }
+        // The Trash UID goes into the record before anything is copied: should
+        // this call die after its COPY, the record must not match a later
+        // deletion of the (then archived) message by the user.
+        if record.trashUID == nil {
+            guard let uid = env.rowUID(trashID), pin(uid) else {
+                return GmailArchiveResumeResult(status: nil, message: "in Trash (row \(trashID)) and ready to be finished, but its Trash UID could not be read or written into the record first — nothing was copied \(state.summary)", drop: false)
+            }
         }
         let result = gmailArchiveRefileAndSettle(trashID: trashID, watermark: record.watermark, deleted: .done,
                                                  env: env, timing: timing)
@@ -323,11 +369,13 @@ func gmailArchiveResumeAll(store: GmailArchivePendingStore, now: TimeInterval,
             report.lines.append("\(label) UNKNOWN — unfinished archive of \(record.messageID): \(error); its record is kept (remove it from \(store.url.path) by hand if the account is gone for good)")
             continue
         }
-        let result = gmailArchiveResume(record: record, env: env, now: now, timing: timing)
+        let result = gmailArchiveResume(record: record, env: env, now: now, timing: timing) { uid in
+            (try? store.update(record) { $0.trashUID = uid }) == true
+        }
         var note = ""
         if result.drop {
             if (try? store.remove(record)) == nil {
-                note = " (its record could not be removed from \(store.url.path): \(result.status == nil ? "it will be looked at again" : "the next call drops it once the index shows the message archived"))"
+                note = " (its record could not be removed from \(store.url.path) and will be looked at again by the next call)"
             }
         } else if result.attempted {
             try? store.update(record) { $0.attempts += 1 }
@@ -345,7 +393,9 @@ func gmailArchiveResumeAll(store: GmailArchivePendingStore, now: TimeInterval,
         // A record dropped without anything done (back in INBOX, already
         // archived) is not worth a line; one that expired is.
         else if result.expired {
-            report.lines.append("\(label) DROPPED — \(record.messageID): \(result.message)")
+            report.lines.append("\(label) DROPPED — \(record.messageID): \(result.message)\(note)")
+        } else if !note.isEmpty {
+            report.lines.append("\(label) UNKNOWN — \(record.messageID): \(result.message)\(note)")
         }
     }
     return report
