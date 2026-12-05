@@ -1226,11 +1226,30 @@ function fingerprintFilter(cands, ds) {
 
 func mailArchiveText(ids requested: [Int64]) throws -> String {
     guard !requested.isEmpty else { throw ToolError("mail_archive requires at least one id") }
+    // One call at a time on this machine, whichever mac-kit process it is in.
+    return try mailArchiveExclusive { try mailArchiveTextLocked(ids: requested) }
+}
+
+private func mailArchiveTextLocked(ids requested: [Int64]) throws -> String {
     // Each message is archived once, however often its id was passed: a
     // second pass would find it gone from INBOX and overwrite the result.
     var seen = Set<Int64>()
     let ids = requested.filter { seen.insert($0).inserted }
     let store = try MailStore()
+
+    // First, the Gmail archives an earlier call left between its two hops —
+    // deleted from INBOX, not yet copied out of Trash (MailArchivePending.swift).
+    // Done before the requested ids are looked up, so they are judged against
+    // the index as it is afterwards.
+    let resumed = gmailArchiveResumeAll(store: .standard, now: { Date().timeIntervalSince1970 }) { record in
+        guard let account = store.accounts.first(where: { $0.uuid == record.accountUUID }),
+              store.isGmailAccount(uuid: account.uuid) else {
+            throw ToolError("its Gmail account is no longer in the mail index")
+        }
+        return gmailArchiveLiveEnv(id: record.originalID, messageID: record.messageID, messageHash: record.messageHash,
+                                   dateSent: record.dateSent, store: store,
+                                   boxes: try store.gmailArchiveBoxes(account: account))
+    }
 
     struct Job { let id: Int64; let mid: String; let account: String; let target: String }
     struct GmailJob { let id: Int64; let mid: String; let hash: Int64; let ds: Int64; let boxes: GmailArchiveBoxes }
@@ -1293,6 +1312,11 @@ func mailArchiveText(ids requested: [Int64]) throws -> String {
     // (Mail.app stuck, Gmail not answering) would strand those in Trash too.
     var stoppedAt: Int64?
     for job in gmailJobs {
+        if let blocked = resumed.blocked {
+            results[job.id] = Outcome(id: job.id, status: .unknown,
+                message: "not attempted: \(blocked) — nothing was changed for this message")
+            continue
+        }
         if let stoppedAt {
             results[job.id] = Outcome(id: job.id, status: .unknown,
                 message: "not attempted: message \(stoppedAt), earlier in this batch, was taken out of INBOX without a clean, confirmed archive — nothing was changed for this message")
@@ -1307,7 +1331,12 @@ func mailArchiveText(ids requested: [Int64]) throws -> String {
 
     // Standard IMAP jobs run after the Gmail ones, so a Gmail message that
     // stops the batch also keeps these from being attempted.
-    if let stoppedAt, !jobs.isEmpty {
+    if let blocked = resumed.blocked {
+        for job in jobs {
+            results[job.id] = Outcome(id: job.id, status: .unknown,
+                message: "not attempted: \(blocked) — nothing was changed for this message")
+        }
+    } else if let stoppedAt, !jobs.isEmpty {
         for job in jobs {
             results[job.id] = Outcome(id: job.id, status: .unknown,
                 message: "not attempted: message \(stoppedAt), earlier in this batch, was taken out of INBOX without a clean, confirmed archive — nothing was changed for this message")
@@ -1352,7 +1381,12 @@ func mailArchiveText(ids requested: [Int64]) throws -> String {
     if healed > 0 { header += ", \(healed) archived only after a repair (HEALED)" }
     if ambiguous > 0 { header += ", \(ambiguous) ambiguous" }
     if unknown > 0 { header += ", \(unknown) unknown" }
-    var lines = [header + ":"]
+    var lines: [String] = []
+    if !resumed.lines.isEmpty {
+        lines.append("Earlier Gmail archives that were left unfinished (deleted from INBOX, not yet copied out of Trash):")
+        lines += resumed.lines
+    }
+    lines.append(header + ":")
     for outcome in ordered {
         lines.append("  [\(outcome.id)] \(outcome.status.rawValue) — \(outcome.message)")
     }
