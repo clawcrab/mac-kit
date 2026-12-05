@@ -98,6 +98,11 @@ import Foundation
 // A UID is only a server acknowledgement when it is a real IMAP UID
 // (1 ... 2^32-2). Mail.app stores Gmail's "UID 0" as 4294967295 (-1 as an
 // unsigned 32-bit value), which is no acknowledgement at all.
+//
+// Between the delete and the COPY the message is in Gmail's Trash. A run that
+// ends there (the acknowledged Trash row did not show up within
+// `arrivalWindow`, or the process was killed) leaves a record, and the next
+// mail_archive call finishes the archive: see MailArchivePending.swift.
 
 let gmailInboxPath = "INBOX"
 let gmailAllMailName = "All Mail"
@@ -437,8 +442,13 @@ func gmailArchiveStep(fromScriptOutput raw: String) -> GmailArchiveStep {
 struct GmailArchiveTiming {
     var poll: TimeInterval = 0.5
     /// How long to wait for the deleted message to show up in Trash with the
-    /// server's acknowledgement.
-    var arrivalWindow: TimeInterval = 45
+    /// server's acknowledgement. This is time spent polling the index, not a
+    /// Mail.app call, so `gmailArchiveCallTimeout` does not bound it. It has
+    /// to cover a slow Gmail: on 2026-12-05 the acknowledged Trash row
+    /// appeared 87s after the delete (Mail.app's own command timeout is
+    /// about 60s, after a 24s wait to leave IDLE). A run that still gives up
+    /// leaves its record for the next call (MailArchivePending.swift).
+    var arrivalWindow: TimeInterval = 150
     /// How long to wait, after the refile, for the index to show a
     /// server-acknowledged "archived".
     var settleWindow: TimeInterval = 45
@@ -475,6 +485,12 @@ struct GmailArchiveEnv {
     var trashMark: () -> String? = { nil }
     /// Ask Mail.app to synchronize the account (re-selects Trash).
     var syncTrash: () -> Void = {}
+    /// Write down, before the delete, that this message is being archived
+    /// (the argument is the run's watermark). False when that failed: the
+    /// run then deletes nothing.
+    var recordPending: (_ watermark: Int64) -> Bool = { _ in true }
+    /// The archive is confirmed, or the delete changed nothing: forget it.
+    var clearPending: () -> Void = {}
     var now: () -> TimeInterval
     var sleep: (TimeInterval) -> Void
 }
@@ -562,10 +578,17 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         return GmailArchiveResult(status: .ambiguous, message: "before archiving: another INBOX copy with the same fingerprint, or a Trash copy already present \(before.summary); the local mail index may be stale; nothing was changed, check in Gmail")
     }
 
+    // From the delete on, the message is in Gmail's Trash until the COPY
+    // lands. Whatever ends this run early, the record lets the next
+    // mail_archive call finish the archive (MailArchivePending.swift).
+    guard env.recordPending(watermark) else {
+        return GmailArchiveResult(status: .error, message: "not archived: could not write the unfinished-archive record (~/.mac-kit/mail-archive-pending.json), and without it a message left in Trash would never be picked up again — nothing was changed")
+    }
     let deleted = env.delete()                 // drops the INBOX label, lands in Trash
     if case .notAttempted(let reason) = deleted {
         let after = env.observe()
         if after == before {
+            env.clearPending()
             return GmailArchiveResult(status: .error, message: "not archived: \(reason) — nothing was changed")
         }
         return GmailArchiveResult(status: .unknown, message: "not archived (\(reason)), but the mail index no longer looks as before \(after.summary) — check in Gmail", stopBatch: true)
@@ -587,22 +610,41 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
             if fresh.count == 1, state.synced?.contains(fresh[0]) == true {
                 trashID = fresh[0]; break
             }
-            if fresh.count > 1 {
+            // Two acknowledged arrivals cannot be told apart. A local-only
+            // row next to an acknowledged one can be Mail.app's own UID-less
+            // row not cleaned up yet after a failed COPY whose message Gmail
+            // moved anyway (2026-12-05): keep looking until it is gone.
+            if fresh.filter({ state.synced?.contains($0) == true }).count > 1 {
                 return GmailArchiveResult(status: .ambiguous, message: "after deleting from INBOX: several new Trash copies carry this fingerprint — nothing was refiled, check in Gmail \(state.summary)", stopBatch: true)
             }
         }
         if env.now() - deleteReturned >= timing.arrivalWindow { break }
         env.sleep(timing.poll)
     }
+    let later = " The archive is recorded as unfinished: the next mail_archive call copies the message into All Mail if it has turned up in Gmail's Trash by then."
     guard let trashID else {
+        if let fresh = gmailArchiveNewCopies(state.trash, watermark: watermark), fresh.count > 1 {
+            return GmailArchiveResult(status: .ambiguous, message: "after deleting from INBOX: several new Trash copies carry this fingerprint — nothing was refiled, check in Gmail \(state.summary)", stopBatch: true)
+        }
         if case .indeterminate(let reason) = deleted {
-            return GmailArchiveResult(status: .unknown, message: "the delete from INBOX failed or timed out (\(reason)) and no new Trash copy appeared within \(Int(timing.arrivalWindow))s — state unknown, check in Gmail before retrying \(state.summary)", stopBatch: true)
+            return GmailArchiveResult(status: .unknown, message: "the delete from INBOX failed or timed out (\(reason)) and no new Trash copy appeared within \(Int(timing.arrivalWindow))s — state unknown, check in Gmail before retrying \(state.summary).\(later)", stopBatch: true)
         }
         if gmailArchiveNewCopies(state.trash, watermark: watermark)?.count == 1 {
-            return GmailArchiveResult(status: .unknown, message: "deleted from INBOX, but the server did not confirm the new Trash copy within \(Int(timing.arrivalWindow))s (offline or slow?), so it was not refiled — not archived; locally it is in Trash, on Gmail it may still be in INBOX or already in Trash, check in Gmail \(state.summary)", stopBatch: true)
+            return GmailArchiveResult(status: .unknown, message: "deleted from INBOX, but the server did not confirm the new Trash copy within \(Int(timing.arrivalWindow))s (offline or slow?), so it was not refiled — not archived; locally it is in Trash, on Gmail it may still be in INBOX or already in Trash, check in Gmail \(state.summary).\(later)", stopBatch: true)
         }
-        return GmailArchiveResult(status: .unknown, message: "deleted from INBOX, but no new Trash copy was seen within \(Int(timing.arrivalWindow))s, so nothing was refiled — state unknown, check in Gmail before retrying \(state.summary)", stopBatch: true)
+        return GmailArchiveResult(status: .unknown, message: "deleted from INBOX, but no new Trash copy was seen within \(Int(timing.arrivalWindow))s, so nothing was refiled — state unknown, check in Gmail before retrying \(state.summary).\(later)", stopBatch: true)
     }
+    let result = gmailArchiveRefileAndSettle(trashID: trashID, watermark: watermark, deleted: deleted, env: env, timing: timing)
+    if result.status == .ok || result.status == .healed { env.clearPending() }
+    return result
+}
+
+/// The second hop, and the verdict: copy this run's acknowledged Trash row
+/// into All Mail and judge the settled index. `deleted` is how the delete
+/// call ended (only `.done` can lead to OK). Also used to finish an archive
+/// an earlier call left in Trash (MailArchivePending.swift).
+func gmailArchiveRefileAndSettle(trashID: Int64, watermark: Int64, deleted: GmailArchiveStep,
+                                 env: GmailArchiveEnv, timing: GmailArchiveTiming) -> GmailArchiveResult {
 
     // Refile (see the header): synchronize so Trash is re-selected, then COPY
     // the Trash row into All Mail; a COPY that does not get its UID was
@@ -744,7 +786,10 @@ let gmailArchiveCallTimeout: TimeInterval = 75
 
 func gmailArchiveLiveEnv(id: Int64, messageID: String, messageHash: Int64, dateSent: Int64,
                          store: MailStore, boxes: GmailArchiveBoxes,
-                         callTimeout: TimeInterval = gmailArchiveCallTimeout) -> GmailArchiveEnv {
+                         callTimeout: TimeInterval = gmailArchiveCallTimeout,
+                         pending: GmailArchivePendingStore = .standard) -> GmailArchiveEnv {
+    let hooks = gmailArchivePendingHooks(store: pending, originalID: id, messageID: messageID,
+                                         messageHash: messageHash, dateSent: dateSent, accountUUID: boxes.accountUUID)
     func act(_ op: String, id target: Int64, src: String, dest: String? = nil, check: String? = nil) -> GmailArchiveStep {
         var job: [String: Any] = ["op": op, "id": target, "mid": messageID, "ds": dateSent,
                                   "accountId": boxes.accountUUID, "srcPath": src]
@@ -780,6 +825,8 @@ func gmailArchiveLiveEnv(id: Int64, messageID: String, messageHash: Int64, dateS
                 }
                 """, timeout: callTimeout)
         },
+        recordPending: hooks.record,
+        clearPending: hooks.clear,
         now: { Date().timeIntervalSinceReferenceDate },
         sleep: { Thread.sleep(forTimeInterval: $0) })
 }
