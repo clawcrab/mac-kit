@@ -376,7 +376,8 @@ struct GmailArchiveResumeReport: Equatable {
 /// Go through every record: finish what can be finished, drop what is done,
 /// leave the rest. `makeEnv` builds the environment for a record's message,
 /// or throws when it cannot (account gone, index unreadable).
-func gmailArchiveResumeAll(store: GmailArchivePendingStore, now: TimeInterval,
+/// `now` is read afresh for every record (finishing one can take minutes).
+func gmailArchiveResumeAll(store: GmailArchivePendingStore, now clock: () -> TimeInterval,
                            timing: GmailArchiveTiming = GmailArchiveTiming(),
                            makeEnv: (GmailArchivePendingRecord) throws -> GmailArchiveEnv) -> GmailArchiveResumeReport {
     var report = GmailArchiveResumeReport()
@@ -388,6 +389,7 @@ func gmailArchiveResumeAll(store: GmailArchivePendingStore, now: TimeInterval,
         return report
     }
     for record in records {
+        let now = clock()
         let label = "  [pending \(record.originalID)]"
         // A finish that was not clean means Mail.app or Gmail is not well:
         // nothing else is copied in this call.
@@ -403,7 +405,7 @@ func gmailArchiveResumeAll(store: GmailArchivePendingStore, now: TimeInterval,
             continue
         }
         let result = gmailArchiveResume(record: record, env: env, now: now, timing: timing) { uid in
-            (try? store.update(record) { $0.trashUID = uid; $0.lastCopyAt = now }) == true
+            (try? store.update(record) { $0.trashUID = uid; $0.lastCopyAt = clock() }) == true
         }
         var note = ""
         if result.drop {

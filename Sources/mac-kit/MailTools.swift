@@ -1241,7 +1241,7 @@ private func mailArchiveTextLocked(ids requested: [Int64]) throws -> String {
     // deleted from INBOX, not yet copied out of Trash (MailArchivePending.swift).
     // Done before the requested ids are looked up, so they are judged against
     // the index as it is afterwards.
-    let resumed = gmailArchiveResumeAll(store: .standard, now: Date().timeIntervalSince1970) { record in
+    let resumed = gmailArchiveResumeAll(store: .standard, now: { Date().timeIntervalSince1970 }) { record in
         guard let account = store.accounts.first(where: { $0.uuid == record.accountUUID }),
               store.isGmailAccount(uuid: account.uuid) else {
             throw ToolError("its Gmail account is no longer in the mail index")

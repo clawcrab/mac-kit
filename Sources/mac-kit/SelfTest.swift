@@ -1316,7 +1316,7 @@ struct SelfTestCommand: ParsableCommand {
         t.check((try? pendingStore.load()) == nil && hooksA.record(500) != nil,
                 "pending store: an undecodable file is an error, never an empty list, and nothing is recorded over it")
         t.equal((try? String(contentsOfFile: pendingPath, encoding: .utf8)) ?? "", "not json", "pending store: ...and the file is left as it was")
-        let unreadableReport = gmailArchiveResumeAll(store: pendingStore, now: 6000) { _ in throw ToolError("unused") }
+        let unreadableReport = gmailArchiveResumeAll(store: pendingStore, now: { 6000 }) { _ in throw ToolError("unused") }
         t.check(unreadableReport.blocked == nil && unreadableReport.lines.count == 1 && unreadableReport.lines[0].contains("could not be read"),
                 "resume all: an unreadable records file is reported and does not block the call")
         try? FileManager.default.removeItem(atPath: pendingPath)
@@ -1357,7 +1357,7 @@ struct SelfTestCommand: ParsableCommand {
         t.equal(((try? pendingStore.load()) ?? []).map(\.watermark), [500], "cycle: ...and its record is on disk")
         cycleClock += 3600   // the next call, an hour later: the message is in Trash, acknowledged
         var envsMade = 0
-        let nextCall = gmailArchiveResumeAll(store: pendingStore, now: 5000 + 3600) { record in
+        let nextCall = gmailArchiveResumeAll(store: pendingStore, now: { 5000 + 3600 }) { record in
             envsMade += 1
             t.check(record.messageHash == 77 && record.dateSent == 1000 && record.accountUUID == "ACC" && record.originalID == 500,
                     "cycle: the next call gets the record's message identity back")
@@ -1368,7 +1368,7 @@ struct SelfTestCommand: ParsableCommand {
         t.check(nextCall.blocked == nil && nextCall.lines.count == 1 && nextCall.lines[0].contains("HEALED") && nextCall.lines[0].contains("<a@x>"),
                 "cycle: ...reports it as HEALED, naming the message, and does not block the call's own batch (\(nextCall.lines))")
         t.equal((try? pendingStore.load())?.count ?? -1, 0, "cycle: ...and the record is gone")
-        let nothingPending = gmailArchiveResumeAll(store: pendingStore, now: 9000) { _ in throw ToolError("unused") }
+        let nothingPending = gmailArchiveResumeAll(store: pendingStore, now: { 9000 }) { _ in throw ToolError("unused") }
         t.check(nothingPending.lines.isEmpty && nothingPending.blocked == nil, "resume all: with no records nothing is reported")
 
         // A finish that cannot be confirmed blocks the call and is counted;
@@ -1383,17 +1383,18 @@ struct SelfTestCommand: ParsableCommand {
                             now: { stuckClock }, sleep: { stuckClock += $0 })
         }
         var stuckEnvs = 0
-        let stuckCall = gmailArchiveResumeAll(store: pendingStore, now: 6000) { _ in stuckEnvs += 1; return stuckEnv() }
+        let stuckCall = gmailArchiveResumeAll(store: pendingStore, now: { 6000 + stuckClock + (stuckEnvs > 0 ? 900 : 0) }) { _ in stuckEnvs += 1; return stuckEnv() }
         t.check(stuckCall.blocked != nil && stuckEnvs == 1 && stuckCall.lines.count == 2,
                 "resume all: an unconfirmed finish blocks the call's batch and the remaining records are not looked at (\(stuckCall.lines))")
         let afterStuck = (try? pendingStore.load()) ?? []
         t.check(afterStuck.count == 2 && afterStuck.first { $0.messageHash == 77 }?.attempts == 1
                     && afterStuck.first { $0.messageHash == 77 }?.trashUID == 7503
+                    && afterStuck.first { $0.messageHash == 77 }?.lastCopyAt == 6900   // read when the COPY goes out, not when the call began
                     && afterStuck.first { $0.messageHash == 88 }?.attempts == 0,
                 "resume all: ...the failed attempt is counted on its record, and both records stay")
         // A record whose account is gone is reported and kept; the next one is still looked at.
         var goneThenFine = 0
-        let accountGone = gmailArchiveResumeAll(store: pendingStore, now: 5001 + gmailArchivePendingInboxGrace) { record in
+        let accountGone = gmailArchiveResumeAll(store: pendingStore, now: { 5001 + gmailArchivePendingInboxGrace }) { record in
             goneThenFine += 1
             if record.messageHash == 77 { throw ToolError("its Gmail account is no longer in the mail index") }
             return GmailArchiveEnv(watermark: { 900 }, observe: { gs([610], [610], []) }, delete: { .done },
@@ -1405,7 +1406,7 @@ struct SelfTestCommand: ParsableCommand {
         t.equal(((try? pendingStore.load()) ?? []).map(\.messageHash), [77],
                 "resume all: ...it stays, while a record whose message is back in INBOX goes without a line")
         // A record that should go but cannot be removed is said, not silent.
-        let cannotRemove = gmailArchiveResumeAll(store: pendingStore, now: 5001 + gmailArchivePendingInboxGrace) { _ in
+        let cannotRemove = gmailArchiveResumeAll(store: pendingStore, now: { 5001 + gmailArchivePendingInboxGrace }) { _ in
             try? "not json".write(toFile: pendingPath, atomically: true, encoding: .utf8)   // the file breaks after it was read
             return GmailArchiveEnv(watermark: { 900 }, observe: { gs([610], [610], []) }, delete: { .done },
                                    refile: { _ in .done }, now: { 0 }, sleep: { _ in })
