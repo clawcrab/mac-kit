@@ -1226,6 +1226,11 @@ function fingerprintFilter(cands, ds) {
 
 func mailArchiveText(ids requested: [Int64]) throws -> String {
     guard !requested.isEmpty else { throw ToolError("mail_archive requires at least one id") }
+    // One call at a time on this machine, whichever mac-kit process it is in.
+    return try mailArchiveExclusive { try mailArchiveTextLocked(ids: requested) }
+}
+
+private func mailArchiveTextLocked(ids requested: [Int64]) throws -> String {
     // Each message is archived once, however often its id was passed: a
     // second pass would find it gone from INBOX and overwrite the result.
     var seen = Set<Int64>()

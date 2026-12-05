@@ -59,7 +59,9 @@ import Foundation
 // delete queued offline can land long after it was recorded) is dropped,
 // unless the index still shows a Trash row for it or cannot be read.
 //
-// The file is shared by every mac-kit process: each change holds an exclusive
+// Only one mail_archive call runs at a time on the machine
+// (`mailArchiveExclusive`), so no two calls act on the same record. Beyond
+// that the file is shared by every mac-kit process: each change holds an exclusive
 // lock on a sibling .lock file for its whole read-modify-write, a record is
 // never written over (a second archive of a message whose record is still
 // there is refused before it deletes anything), and a decision made on a
@@ -181,6 +183,24 @@ struct GmailArchivePendingStore {
             return true
         }
     }
+}
+
+/// Run `body` while holding the machine-wide mail_archive lock (an exclusive
+/// flock on `lockURL`; blocks while another call holds it). One mail_archive
+/// call at a time, across every mac-kit process: two calls going through the
+/// same records could otherwise both copy the same Trash row, or one could
+/// drop a record the other is acting on — and two archives interleaving their
+/// deletes and COPYs in Mail.app is nothing the index checks were built for.
+func mailArchiveExclusive<T>(lockURL: URL = FileManager.default.homeDirectoryForCurrentUser
+                                 .appendingPathComponent(".mac-kit/mail-archive.lock"),
+                             _ body: () throws -> T) throws -> T {
+    try FileManager.default.createDirectory(at: lockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let fd = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+    guard fd >= 0 else { throw ToolError("could not open the mail_archive lock \(lockURL.path) (errno \(errno)) — nothing was changed") }
+    defer { close(fd) }
+    guard flock(fd, LOCK_EX) == 0 else { throw ToolError("could not take the mail_archive lock \(lockURL.path) (errno \(errno)) — nothing was changed") }
+    defer { flock(fd, LOCK_UN) }
+    return try body()
 }
 
 /// The record-keeping a run does around its delete (GmailArchiveEnv's

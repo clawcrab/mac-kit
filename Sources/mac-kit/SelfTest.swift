@@ -1208,6 +1208,41 @@ struct SelfTestCommand: ParsableCommand {
         t.check(resumedBack.refiledIDs.isEmpty && resumedBack.result.drop && resumedBack.result.status == nil,
                 "resume: a message back in INBOX is not touched and its record goes")
 
+        // The first COPY did land, but the index shows it late; meanwhile the
+        // user deleted the message again (a new Trash row, another UID). The
+        // second COPY must not take that row.
+        var retargetCopies: [Int64] = [], retargetClock: TimeInterval = 0
+        func retargetEnv(sameUID: Bool) -> GmailArchiveEnv {
+            GmailArchiveEnv(
+                watermark: { 900 },
+                observe: { retargetCopies.isEmpty ? gs([], [], [503]) : gs([], [], [530]) },
+                delete: { .done }, refile: { id in retargetCopies.append(id); return .done },
+                rowUID: { sameUID ? 7503 : $0 + 7000 },
+                now: { retargetClock }, sleep: { retargetClock += $0 })
+        }
+        let otherUID = gmailArchiveRefileAndSettle(trashID: 503, watermark: 500, deleted: .done, env: retargetEnv(sameUID: false),
+                                                   timing: GmailArchiveTiming())
+        t.check(retargetCopies == [503] && otherUID.status != .ok && otherUID.status != .healed,
+                "second COPY: a new Trash row with another UID (a later deletion) is never copied (\(retargetCopies), \(otherUID.status.rawValue))")
+        retargetCopies = []
+        _ = gmailArchiveRefileAndSettle(trashID: 503, watermark: 500, deleted: .done, env: retargetEnv(sameUID: true),
+                                        timing: GmailArchiveTiming())
+        t.equal(retargetCopies, [503, 530], "second COPY: the same message-in-Trash re-listed under another ROWID (same UID) is still copied")
+
+        // One mail_archive call at a time, across processes: an exclusive lock.
+        let lockURL = URL(fileURLWithPath: NSTemporaryDirectory() + "mac-kit-selftest-lock-\(getpid())/archive.lock")
+        let lockState = NSLock()
+        var inside = 0, overlaps = 0, ran = 0
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            _ = try? mailArchiveExclusive(lockURL: lockURL) {
+                lockState.lock(); inside += 1; if inside > 1 { overlaps += 1 }; ran += 1; lockState.unlock()
+                Thread.sleep(forTimeInterval: 0.01)
+                lockState.lock(); inside -= 1; lockState.unlock()
+            }
+        }
+        t.check(ran == 8 && overlaps == 0, "lock: 8 concurrent mail_archive bodies run one at a time (\(ran) ran, \(overlaps) overlaps)")
+        try? FileManager.default.removeItem(at: lockURL.deletingLastPathComponent())
+
         // The records file, and the whole cycle: a run that gives up leaves a
         // record; the next call finds the message in Trash and finishes.
         let pendingPath = NSTemporaryDirectory() + "mac-kit-selftest-pending-\(getpid())/pending.json"

@@ -680,6 +680,7 @@ func gmailArchiveRefileAndSettle(trashID: Int64, watermark: Int64, deleted: Gmai
     var ignored = 0
     var copies = 0
     var target = trashID
+    let targetUID = env.rowUID(trashID)
     while copies < max(1, timing.copyAttempts) {
         let markBefore = env.trashMark()
         env.syncTrash()
@@ -718,8 +719,13 @@ func gmailArchiveRefileAndSettle(trashID: Int64, watermark: Int64, deleted: Gmai
         phantoms += (gmailArchiveNewCopies(look.allMail, watermark: watermark) ?? [])
             .filter { !phantoms.contains($0) && look.synced?.contains($0) != true }
         // The server copy must still be the one acknowledged Trash row of this run.
+        // Should Mail.app have re-listed it under another ROWID, it must be the
+        // same message-in-Trash (same Trash UID): a row with another UID is a
+        // later deletion (the COPY did land, and the user deleted the message
+        // again), which is not this run's to copy.
         guard let trash = gmailArchiveNewCopies(look.trash, watermark: watermark), trash.count == 1,
-              look.synced?.contains(trash[0]) == true else { break }
+              look.synced?.contains(trash[0]) == true,
+              trash[0] == target || (targetUID != nil && env.rowUID(trash[0]) == targetUID) else { break }
         target = trash[0]
     }
 
