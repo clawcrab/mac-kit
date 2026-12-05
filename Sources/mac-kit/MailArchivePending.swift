@@ -88,6 +88,9 @@ struct GmailArchivePendingRecord: Codable, Equatable {
     /// The IMAP UID, in Trash, of the row this archive's delete produced —
     /// set once the run has seen it acknowledged. nil: never seen.
     var trashUID: Int64?
+    /// When a COPY of that row was last about to be issued (seconds since
+    /// 1970), by the run or by a resume. nil: never.
+    var lastCopyAt: TimeInterval?
 
     func sameMessage(as other: GmailArchivePendingRecord) -> Bool {
         accountUUID == other.accountUUID && messageHash == other.messageHash && dateSent == other.dateSent
@@ -104,6 +107,11 @@ struct GmailArchivePendingRecord: Codable, Equatable {
 /// well after the record was written (a delete queued while offline): a
 /// record is given up on after twice that.
 let gmailArchivePendingMaxAge: TimeInterval = 60 * 24 * 3600
+/// How long after a COPY was issued before a resume may issue another. A
+/// Mail.app call that timed out (or whose caller was killed) can still be
+/// carried out by Mail.app afterwards; a resume that follows at once would
+/// copy the same Trash row a second time.
+let gmailArchiveResumeCopyGap: TimeInterval = 600
 /// How old a record must be before "the message is in INBOX" ends it. Mail.app
 /// gives up on a server command after about a minute; an hour leaves room
 /// for a hung Mail.app call whose delete lands late.
@@ -234,7 +242,7 @@ func gmailArchivePendingHooks(store: GmailArchivePendingStore, originalID: Int64
         },
         noteTrashUID: { uid in
             guard let record = written else { return false }
-            return (try? store.update(record) { $0.trashUID = uid }) == true
+            return (try? store.update(record) { $0.trashUID = uid; $0.lastCopyAt = now() }) == true
         })
 }
 
@@ -331,10 +339,15 @@ func gmailArchiveResume(record: GmailArchivePendingRecord, env: GmailArchiveEnv,
         // The Trash UID goes into the record before anything is copied: should
         // this call die after its COPY, the record must not match a later
         // deletion of the (then archived) message by the user.
-        if record.trashUID == nil {
-            guard let uid = env.rowUID(trashID), pin(uid) else {
-                return GmailArchiveResumeResult(status: nil, message: "in Trash (row \(trashID)) and ready to be finished, but its Trash UID could not be read or written into the record first — nothing was copied \(state.summary)", drop: false)
-            }
+        // An earlier COPY of this row may still be on its way in Mail.app
+        // (its call timed out or its caller was killed): not yet.
+        if let last = record.lastCopyAt, now - last < gmailArchiveResumeCopyGap, now >= last {
+            return GmailArchiveResumeResult(status: nil, message: "still in Trash (row \(trashID)); a COPY into All Mail was issued \(Int(now - last))s ago and may still be in progress in Mail.app — not copying again within \(Int(gmailArchiveResumeCopyGap / 60)) minutes \(state.summary)", drop: false)
+        }
+        // The Trash UID (and the time) go into the record before anything is
+        // copied — also when the record already has the UID, for the time.
+        guard let uid = env.rowUID(trashID), pin(uid) else {
+            return GmailArchiveResumeResult(status: nil, message: "in Trash (row \(trashID)) and ready to be finished, but its Trash UID could not be read or written into the record first — nothing was copied \(state.summary)", drop: false)
         }
         let result = gmailArchiveRefileAndSettle(trashID: trashID, watermark: record.watermark, deleted: .done,
                                                  env: env, timing: timing)
@@ -390,7 +403,7 @@ func gmailArchiveResumeAll(store: GmailArchivePendingStore, now: TimeInterval,
             continue
         }
         let result = gmailArchiveResume(record: record, env: env, now: now, timing: timing) { uid in
-            (try? store.update(record) { $0.trashUID = uid }) == true
+            (try? store.update(record) { $0.trashUID = uid; $0.lastCopyAt = now }) == true
         }
         var note = ""
         if result.drop {

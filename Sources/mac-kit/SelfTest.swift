@@ -1115,7 +1115,7 @@ struct SelfTestCommand: ParsableCommand {
 
         // One record, resumed against a simulated index.
         func resumeSim(attempts: Int = 0, age: TimeInterval = 3600, refile: GmailArchiveStep = .done, trashUID: Int64? = nil,
-                       pinWorks: Bool = true, uidReadable: Bool = true,
+                       pinWorks: Bool = true, uidReadable: Bool = true, lastCopyAgo: TimeInterval? = nil,
                        world: @escaping (_ sinceCopy: TimeInterval?) -> GmailArchiveState)
             -> (result: GmailArchiveResumeResult, refiledIDs: [Int64], deletes: Int, pinned: [Int64]) {
             var pinned: [Int64] = []
@@ -1133,7 +1133,7 @@ struct SelfTestCommand: ParsableCommand {
                 now: { clock }, sleep: { clock += $0 })
             let record = GmailArchivePendingRecord(originalID: 500, messageID: "<m@x>", messageHash: 77, dateSent: 1000,
                                                    accountUUID: "ACC", watermark: 500, recordedAt: 10_000 - age, attempts: attempts,
-                                                   trashUID: trashUID)
+                                                   trashUID: trashUID, lastCopyAt: lastCopyAgo.map { 10_000 - $0 })
             let result = gmailArchiveResume(record: record, env: env, now: 10_000) { uid in
                 if pinWorks && refiledIDs.isEmpty { pinned.append(uid) }   // before any COPY
                 return pinWorks
@@ -1181,8 +1181,14 @@ struct SelfTestCommand: ParsableCommand {
         t.check(userDeleted.refiledIDs.isEmpty && userDeleted.result.drop && userDeleted.result.status == nil,
                 "resume: a message the user deleted after its archive completed is not copied out of Trash")
         let sameUID = resumeSim(trashUID: 7503, world: strandedThenCopied)
-        t.check(sameUID.result.status == .healed && sameUID.refiledIDs == [503] && sameUID.pinned.isEmpty,
-                "resume: the Trash row with the recorded UID is finished")
+        t.check(sameUID.result.status == .healed && sameUID.refiledIDs == [503] && sameUID.pinned == [7503],
+                "resume: the Trash row with the recorded UID is finished, the COPY's time stamped into the record first")
+        // A COPY issued moments ago (its Mail.app call timed out) may still be carried out.
+        let copyInFlight = resumeSim(trashUID: 7503, lastCopyAgo: 30, world: strandedThenCopied)
+        t.check(copyInFlight.refiledIDs.isEmpty && !copyInFlight.result.drop && !copyInFlight.result.attempted && !copyInFlight.result.stopBatch,
+                "resume: no second COPY within \(Int(gmailArchiveResumeCopyGap))s of the last one; the record stays and the call is not blocked (\(copyInFlight.result.message))")
+        let copyLongAgo = resumeSim(trashUID: 7503, lastCopyAgo: gmailArchiveResumeCopyGap + 1, world: strandedThenCopied)
+        t.check(copyLongAgo.result.status == .healed && copyLongAgo.refiledIDs == [503], "resume: ...after that it is finished")
         let resumedRecent = resumeSim(age: 60) { _ in gs([500], [500], []) }
         t.check(!resumedRecent.result.drop && resumedRecent.refiledIDs.isEmpty, "resume: a minute-old record whose message shows in INBOX is kept")
         // Finished only by a second COPY: HEALED, and nothing more is copied in that call.
@@ -1290,6 +1296,8 @@ struct SelfTestCommand: ParsableCommand {
             _ = hooksB.record(650)
         } else { t.check(false, "pending store: fixture record missing") }
         t.check(hooksA.noteTrashUID(7503), "pending store: the Trash UID is written")
+        t.equal(((try? pendingStore.load()) ?? []).first { $0.messageHash == 77 }?.lastCopyAt, 5000,
+                "pending store: ...with the time, since the run's COPY follows")
         t.check(((try? pendingStore.load()) ?? []).first { $0.messageHash == 77 }?.trashUID == 7503
                     && ((try? pendingStore.load()) ?? []).first { $0.messageHash == 88 }?.trashUID == nil,
                 "pending store: the Trash UID is noted on that message's record only")
