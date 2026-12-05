@@ -663,6 +663,8 @@ struct SelfTestCommand: ParsableCommand {
             /// Calls to the unfinished-archive record: written / removed.
             var recorded = 0
             var cleared = 0
+            /// Trash UIDs the run noted in its record (a row's UID is its id + 7000).
+            var notedUIDs: [Int64] = []
             /// A record was written and not removed: the next call would resume.
             var pendingLeft: Bool { recorded > cleared }
         }
@@ -682,6 +684,7 @@ struct SelfTestCommand: ParsableCommand {
             var refiledIDs: [Int64] = []
             var deletes = 0
             var recorded = 0, cleared = 0
+            var notedUIDs: [Int64] = []
             let env = GmailArchiveEnv(
                 watermark: { watermark },
                 observe: { world(clock, times) },
@@ -699,14 +702,16 @@ struct SelfTestCommand: ParsableCommand {
                     if recordWorks && deletes == 0 { recorded += 1 }
                     return recordWorks
                 },
-                clearPending: { cleared += 1 },
+                clearPending: { cleared += 1; return true },
+                notePendingTrashUID: { uid in if refiledIDs.isEmpty { notedUIDs.append(uid) } },   // before any COPY
+                rowUID: { $0 + 7000 },
                 now: { clock },
                 sleep: { clock += $0 })
             let result = gmailArchiveRun(id: 500, env: env, timing: timing)
             let d = times.deletedAt ?? 0
             return ArchiveSim(result: result, refiledIDs: refiledIDs, deletes: deletes, elapsed: clock,
                               refiledAt: times.refiles.map { $0 - d }, syncedAt: times.syncs.map { $0 - d },
-                              recorded: recorded, cleared: cleared)
+                              recorded: recorded, cleared: cleared, notedUIDs: notedUIDs)
         }
         /// The simple form: the world as a function of the time since the
         /// delete and since the (latest) COPY returned.
@@ -1056,6 +1061,9 @@ struct SelfTestCommand: ParsableCommand {
         }
         t.check(trashNeverAcked.result.message.contains("next mail_archive call"),
                 "pending: a run that gives up waiting says the next call will finish it")
+        t.check(good.notedUIDs == [7501] && slowHop.notedUIDs == [7503] && allIgnored.notedUIDs == [7501],
+                "pending: once the acknowledged Trash row is seen, its Trash UID goes into the record before the COPY")
+        t.check(trashNeverAcked.notedUIDs.isEmpty && uidZero.notedUIDs.isEmpty, "pending: no Trash UID is noted for a row the server never acknowledged")
         let cannotRecord = simulateFull(recordWorks: false) { now, times in
             healthy(times.deletedAt.map { now - $0 }, times.refiles.last.map { now - $0 })
         }
@@ -1085,10 +1093,22 @@ struct SelfTestCommand: ParsableCommand {
         planKeeps(gs([], [504], [], local: [504]), "resume plan: a local-only All Mail copy is not 'archived'")
         planKeeps(.unreadable, "resume plan: an unreadable index is left alone")
         planDrops(gs([510], [510], []), "resume plan: back in INBOX (Gmail never moved it) needs no finishing")
+        if case .keep = gmailArchiveResumePlan(state: gs([500], [500], []), watermark: 500, age: gmailArchivePendingInboxGrace - 1) {
+            t.check(true, "resume plan: in INBOX but recorded moments ago (the delete may still land) keeps the record")
+        } else { t.check(false, "resume plan: in INBOX but recorded moments ago (the delete may still land) keeps the record") }
+        // A record whose run saw its Trash row only ever matches that Trash UID.
+        t.equal(gmailArchiveResumePlan(state: gs([], [], [503]), watermark: 500, trashUID: 7503, uidOfRow: { $0 + 7000 }), .refile(503),
+                "resume plan: the Trash row with the recorded Trash UID is finished")
+        if case .drop = gmailArchiveResumePlan(state: gs([], [], [530]), watermark: 500, trashUID: 7503, uidOfRow: { $0 + 7000 }) {
+            t.check(true, "resume plan: a Trash row with another UID (archived, then deleted by the user) is never copied back, and ends the record")
+        } else { t.check(false, "resume plan: a Trash row with another UID (archived, then deleted by the user) is never copied back, and ends the record") }
+        if case .keep = gmailArchiveResumePlan(state: gs([], [], [503]), watermark: 500, trashUID: 7503, uidOfRow: { _ in nil }) {
+            t.check(true, "resume plan: a Trash row whose UID cannot be read is left alone")
+        } else { t.check(false, "resume plan: a Trash row whose UID cannot be read is left alone") }
         planDrops(gs([], [504], []), "resume plan: archived after all needs no finishing")
 
         // One record, resumed against a simulated index.
-        func resumeSim(attempts: Int = 0, age: TimeInterval = 3600, refile: GmailArchiveStep = .done,
+        func resumeSim(attempts: Int = 0, age: TimeInterval = 3600, refile: GmailArchiveStep = .done, trashUID: Int64? = nil,
                        world: @escaping (_ sinceCopy: TimeInterval?) -> GmailArchiveState)
             -> (result: GmailArchiveResumeResult, refiledIDs: [Int64], deletes: Int) {
             var clock: TimeInterval = 0
@@ -1101,9 +1121,11 @@ struct SelfTestCommand: ParsableCommand {
                 refile: { id in refiledIDs.append(id); if refile == .done { copies.append(clock) }; return refile },
                 trashMark: { String(100 + 10 * syncs.filter { clock - $0 >= 2 }.count) },
                 syncTrash: { syncs.append(clock) },
+                rowUID: { $0 + 7000 },
                 now: { clock }, sleep: { clock += $0 })
             let record = GmailArchivePendingRecord(originalID: 500, messageID: "<m@x>", messageHash: 77, dateSent: 1000,
-                                                   accountUUID: "ACC", watermark: 500, recordedAt: 10_000 - age, attempts: attempts)
+                                                   accountUUID: "ACC", watermark: 500, recordedAt: 10_000 - age, attempts: attempts,
+                                                   trashUID: trashUID)
             let result = gmailArchiveResume(record: record, env: env, now: 10_000)
             return (result, refiledIDs, deletes)
         }
@@ -1128,6 +1150,37 @@ struct SelfTestCommand: ParsableCommand {
         let resumedExpired = resumeSim(age: gmailArchivePendingMaxAge + 60) { _ in gs([], [], []) }
         t.check(resumedExpired.refiledIDs.isEmpty && resumedExpired.result.drop && resumedExpired.result.expired,
                 "resume: a record older than Gmail's Trash retention that cannot be finished is dropped")
+        let resumedOldButThere = resumeSim(age: gmailArchivePendingMaxAge + 60) { _ in gs([], [], [501], local: [501]) }
+        t.check(!resumedOldButThere.result.drop, "resume: an old record whose message still shows a Trash row is not given up on")
+        let resumedOldUnreadable = resumeSim(age: gmailArchivePendingMaxAge + 60) { _ in .unreadable }
+        t.check(!resumedOldUnreadable.result.drop, "resume: an old record is not given up on while the index cannot be read")
+        t.check(gmailArchivePendingMaxAge >= 60 * 86400, "resume: records are kept well past Gmail's 30-day Trash retention")
+        // The archive completed, its record outlived it, and the user deleted the message later.
+        let userDeleted = resumeSim(trashUID: 7503, world: { _ in gs([], [], [530]) })
+        t.check(userDeleted.refiledIDs.isEmpty && userDeleted.result.drop && userDeleted.result.status == nil,
+                "resume: a message the user deleted after its archive completed is not copied out of Trash")
+        let sameUID = resumeSim(trashUID: 7503, world: strandedThenCopied)
+        t.check(sameUID.result.status == .healed && sameUID.refiledIDs == [503], "resume: the Trash row with the recorded UID is finished")
+        let resumedRecent = resumeSim(age: 60) { _ in gs([500], [500], []) }
+        t.check(!resumedRecent.result.drop && resumedRecent.refiledIDs.isEmpty, "resume: a minute-old record whose message shows in INBOX is kept")
+        // Finished only by a second COPY: HEALED, and nothing more is copied in that call.
+        var healCopies = 0, healClock: TimeInterval = 0
+        let healEnv = GmailArchiveEnv(
+            watermark: { 900 },
+            observe: {
+                healCopies == 0 ? gs([], [], [503])
+                    : healCopies == 1 ? gs([], [504], [503], local: [504])
+                    : GmailArchiveState(inbox: [], allMail: [504, 520], trash: [], recovered: [], synced: [520])
+            },
+            delete: { .done }, refile: { _ in healCopies += 1; return .done },
+            now: { healClock }, sleep: { healClock += $0 })
+        let healRecord = GmailArchivePendingRecord(originalID: 500, messageID: "<m@x>", messageHash: 77, dateSent: 1000,
+                                                   accountUUID: "ACC", watermark: 500, recordedAt: 0)
+        let healedTwice = gmailArchiveResume(record: healRecord, env: healEnv, now: 7200)
+        t.check(healedTwice.status == .healed && healedTwice.drop && healedTwice.stopBatch && healCopies == 2,
+                "resume: finished only by a second COPY is HEALED and stops the call's batch (\(healedTwice.message))")
+        t.check(!resumedOK.result.stopBatch && resumedStuck.result.stopBatch,
+                "resume: a clean finish does not stop the batch; an unconfirmed one does")
         let resumedBack = resumeSim { _ in gs([510], [510], []) }
         t.check(resumedBack.refiledIDs.isEmpty && resumedBack.result.drop && resumedBack.result.status == nil,
                 "resume: a message back in INBOX is not touched and its record goes")
@@ -1148,11 +1201,23 @@ struct SelfTestCommand: ParsableCommand {
         t.check(stored.count == 2 && stored.first { $0.messageHash == 77 }?.watermark == 510
                     && stored.first { $0.messageHash == 88 }?.messageID == "<b@x>",
                 "pending store: one record per message; recording the same message again replaces it")
-        hooksB.clear()
+        hooksA.noteTrashUID(7503)
+        t.check(((try? pendingStore.load()) ?? []).first { $0.messageHash == 77 }?.trashUID == 7503
+                    && ((try? pendingStore.load()) ?? []).first { $0.messageHash == 88 }?.trashUID == nil,
+                "pending store: the Trash UID is noted on that message's record only")
+        t.check(hooksB.clear(), "pending store: clearing reports success")
         t.equal(((try? pendingStore.load()) ?? []).map(\.messageHash), [77], "pending store: clearing removes that message's record only")
-        hooksA.clear()
+        _ = hooksA.clear()
+        // Writers in parallel (other mac-kit processes share the file) lose nothing.
+        DispatchQueue.concurrentPerform(iterations: 24) { i in
+            let hooks = gmailArchivePendingHooks(store: pendingStore, originalID: Int64(i), messageID: "<p\(i)@x>",
+                                                 messageHash: Int64(1000 + i), dateSent: 1, accountUUID: "ACC")
+            _ = hooks.record(1)
+        }
+        t.equal(((try? pendingStore.load()) ?? []).count, 24, "pending store: 24 concurrent writers leave 24 records")
+        try? FileManager.default.removeItem(atPath: pendingPath)
         try? "not json".write(toFile: pendingPath, atomically: true, encoding: .utf8)
-        t.check((try? pendingStore.load()) == nil && !hooksA.record(500),
+        t.check((try? pendingStore.load()) == nil && !hooksA.record(500) && !hooksA.clear(),
                 "pending store: an undecodable file is an error, never an empty list, and nothing is recorded over it")
         t.equal((try? String(contentsOfFile: pendingPath, encoding: .utf8)) ?? "", "not json", "pending store: ...and the file is left as it was")
         let unreadableReport = gmailArchiveResumeAll(store: pendingStore, now: 6000) { _ in throw ToolError("unused") }
@@ -1224,7 +1289,7 @@ struct SelfTestCommand: ParsableCommand {
                 "resume all: ...the failed attempt is counted on its record, and both records stay")
         // A record whose account is gone is reported and kept; the next one is still looked at.
         var goneThenFine = 0
-        let accountGone = gmailArchiveResumeAll(store: pendingStore, now: 6000) { record in
+        let accountGone = gmailArchiveResumeAll(store: pendingStore, now: 5001 + gmailArchivePendingInboxGrace) { record in
             goneThenFine += 1
             if record.messageHash == 77 { throw ToolError("its Gmail account is no longer in the mail index") }
             return GmailArchiveEnv(watermark: { 900 }, observe: { gs([610], [610], []) }, delete: { .done },

@@ -490,7 +490,13 @@ struct GmailArchiveEnv {
     /// run then deletes nothing.
     var recordPending: (_ watermark: Int64) -> Bool = { _ in true }
     /// The archive is confirmed, or the delete changed nothing: forget it.
-    var clearPending: () -> Void = {}
+    /// False when the record could not be removed.
+    var clearPending: () -> Bool = { true }
+    /// The run has seen its acknowledged Trash row: note its Trash UID in the
+    /// record, so that only this message-in-Trash is ever finished later.
+    var notePendingTrashUID: (_ uid: Int64) -> Void = { _ in }
+    /// The IMAP UID (messages.remote_id) of a row, when it is a real one.
+    var rowUID: (_ rowID: Int64) -> Int64? = { _ in nil }
     var now: () -> TimeInterval
     var sleep: (TimeInterval) -> Void
 }
@@ -588,7 +594,7 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
     if case .notAttempted(let reason) = deleted {
         let after = env.observe()
         if after == before {
-            env.clearPending()
+            _ = env.clearPending()
             return GmailArchiveResult(status: .error, message: "not archived: \(reason) — nothing was changed")
         }
         return GmailArchiveResult(status: .unknown, message: "not archived (\(reason)), but the mail index no longer looks as before \(after.summary) — check in Gmail", stopBatch: true)
@@ -634,8 +640,15 @@ func gmailArchiveRun(id: Int64, env: GmailArchiveEnv, timing: GmailArchiveTiming
         }
         return GmailArchiveResult(status: .unknown, message: "deleted from INBOX, but no new Trash copy was seen within \(Int(timing.arrivalWindow))s, so nothing was refiled — state unknown, check in Gmail before retrying \(state.summary).\(later)", stopBatch: true)
     }
+    // From here on only this message-in-Trash is this archive's: a record
+    // that outlives the run must not match a later deletion by the user.
+    if let uid = env.rowUID(trashID) { env.notePendingTrashUID(uid) }
     let result = gmailArchiveRefileAndSettle(trashID: trashID, watermark: watermark, deleted: deleted, env: env, timing: timing)
-    if result.status == .ok || result.status == .healed { env.clearPending() }
+    if result.status == .ok || result.status == .healed, !env.clearPending() {
+        // Harmless for the mail (the record names the Trash UID this archive
+        // has just emptied out of Trash, and the next call drops it), but said.
+        return GmailArchiveResult(status: result.status, message: result.message + " (the unfinished-archive record in ~/.mac-kit/mail-archive-pending.json could not be removed; the next mail_archive call drops it)", stopBatch: result.stopBatch)
+    }
     return result
 }
 
@@ -827,6 +840,12 @@ func gmailArchiveLiveEnv(id: Int64, messageID: String, messageHash: Int64, dateS
         },
         recordPending: hooks.record,
         clearPending: hooks.clear,
+        notePendingTrashUID: hooks.noteTrashUID,
+        rowUID: { rowID in
+            let uid = (try? store.db.query("SELECT remote_id FROM messages WHERE ROWID = ? LIMIT 1", [.int(rowID)]))?
+                .first?.first?.intValue
+            return gmailArchiveValidUID(uid) ? uid : nil
+        },
         now: { Date().timeIntervalSinceReferenceDate },
         sleep: { Thread.sleep(forTimeInterval: $0) })
 }
