@@ -1702,12 +1702,12 @@ struct SelfTestCommand: ParsableCommand {
                 t.check(false, "tool definition has a name and a description"); continue
             }
             toolDescriptions[name] = description
-            let limit = name == "mail_archive" ? 750 : 550
+            let limit = name == "mail_archive" ? 950 : 550
             t.check(description.count <= limit, "\(name) description is at most \(limit) characters (is \(description.count))")
         }
         let requiredPhrases: [String: [String]] = [
             "mail_archive": ["never deletes", "OK is the only clean success", "HEALED", "UNKNOWN", "before retrying",
-                             "rest of the batch is skipped", "[pending <id>]", "mail_rescue_recovered"],
+                             "rest of the batch is not attempted", "HEALED included", "if a finish is attempted and not clean", "[pending <id>]", "mail_rescue_recovered"],
             "mail_rescue_recovered": ["dry run", "moves nothing", "apply: true", "exactly one", "message_id",
                                       "MOVED_LOCALLY", "STILL_IN_RECOVERED", "UNKNOWN", "Never deletes"],
             "mail_send": ["from_account", "never silently sends from another address", "attachment path aborts"],
