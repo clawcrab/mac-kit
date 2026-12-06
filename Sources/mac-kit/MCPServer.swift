@@ -47,7 +47,7 @@ struct MCPServer {
         ],
         [
             "name": "map_eta",
-            "description": "Travel time and route between two places via Apple Maps (MKDirections). Driving ETA includes current traffic. Returns best route plus alternatives.",
+            "description": "Travel time and route between two places via Apple Maps. Driving ETA includes current traffic. Returns the best route plus alternatives.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -64,7 +64,7 @@ struct MCPServer {
         ],
         [
             "name": "safari_open",
-            "description": "Open a URL in the real Safari browser (front window, reused if open) and wait for the page to finish loading (up to 15s). Returns final URL, title, and readyState. Requires Safari's \"Allow JavaScript from Apple Events\" developer setting.",
+            "description": "Open a URL in Safari (reuses the front window) and wait up to 15s for it to load. Returns final URL, title and readyState. Needs Safari's \"Allow JavaScript from Apple Events\" setting.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -78,7 +78,7 @@ struct MCPServer {
         ],
         [
             "name": "safari_snapshot",
-            "description": "Snapshot the interactive elements of Safari's front page: links, buttons, inputs, headings, etc. Each line is `[ref] role \"name\" (extra)`. Refs (e0, e1, ...) are used by safari_click/safari_fill and stay valid until the next snapshot. Capped at 150 elements.",
+            "description": "List the interactive elements of Safari's front page, one `[ref] role \"name\" (extra)` line each, max 150. Refs (e0, e1, ...) are for safari_click/safari_fill and stay valid until the next snapshot.",
             "inputSchema": [
                 "type": "object",
                 "properties": [String: Any]()
@@ -86,7 +86,7 @@ struct MCPServer {
         ],
         [
             "name": "safari_click",
-            "description": "Click an element in Safari's front page by snapshot ref (synthetic click). Returns ok plus the page's readyState/title/URL afterwards — re-run safari_snapshot if the page navigated.",
+            "description": "Click an element by snapshot ref. Returns ok plus readyState/title/URL afterwards; re-run safari_snapshot if the page navigated.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -100,7 +100,7 @@ struct MCPServer {
         ],
         [
             "name": "safari_fill",
-            "description": "Fill a text input, textarea, or contenteditable in Safari's front page by snapshot ref. Sets the value and dispatches input/change events (does not submit).",
+            "description": "Fill an input, textarea or contenteditable by snapshot ref (fires input/change events; does not submit).",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -140,7 +140,7 @@ struct MCPServer {
         ],
         [
             "name": "vision_ocr",
-            "description": "Extract text from a local raster image (PNG/JPEG/HEIC/TIFF) using Apple's on-device Vision framework (VNRecognizeTextRequest, accurate mode). Returns text lines in reading order with per-line confidence. No network, no permissions needed.",
+            "description": "OCR a local image (PNG/JPEG/HEIC/TIFF) with Apple's on-device Vision. Returns text lines in reading order with per-line confidence. Offline, no permissions needed.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -159,7 +159,7 @@ struct MCPServer {
         ],
         [
             "name": "mail_unread",
-            "description": "List unread messages from Apple Mail's local index (read-only), newest first, across all accounts or one. Junk/Trash/Spam are excluded; Gmail-style accounts show only messages still in INBOX (archived unread are skipped). Each line starts with [id] for mail_read.",
+            "description": "List unread messages from Mail.app's local index, newest first, all accounts or one. Skips Junk/Trash/Spam; for Gmail only messages still in INBOX. Each line starts with [id] for mail_read.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -173,7 +173,7 @@ struct MCPServer {
         ],
         [
             "name": "mail_search",
-            "description": "Search Apple Mail's local index (read-only) by subject or sender name/address (case-insensitive substring). Returns date, from, subject, account/mailbox, newest first, with [id] for mail_read.",
+            "description": "Search Mail.app's local index by subject or sender name/address (case-insensitive substring), newest first. Lines show date, from, subject, account/mailbox and [id] for mail_read.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -200,7 +200,7 @@ struct MCPServer {
         ],
         [
             "name": "mail_read",
-            "description": "Read one message by id (from mail_search/mail_unread): headers (from/to/cc/date/subject/mailbox) plus the text body (text/plain preferred, HTML tag-stripped otherwise), truncated to ~6000 chars. If Mail.app hasn't downloaded the body yet, returns metadata with a note.",
+            "description": "Read one message by id: headers (from/to/cc/date/subject/mailbox) plus text body, truncated to ~6000 chars. If Mail.app hasn't downloaded the body yet, returns metadata with a note.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -211,7 +211,7 @@ struct MCPServer {
         ],
         [
             "name": "mail_send",
-            "description": "Send an email through Mail.app (AppleScript) — sends immediately, no draft step. Optionally pick the sending account by name or address; otherwise Mail's default account is used. Mail.app's raw `sender` property silently falls back to the default account when the value is unvalidated — this tool validates from_account against mounted accounts and errors (listing the available accounts) instead of ever sending from the wrong address. Attachments are checked on disk before sending; any missing path aborts the send. Requires macOS Automation permission for Mail.",
+            "description": "Send an email through Mail.app immediately (no draft). from_account picks the sending account by name or address; without it Mail's default account is used. A from_account that matches no account, or several, is an error listing the accounts: it never silently sends from another address. Any missing attachment path aborts the send. Needs Automation permission for Mail.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -220,14 +220,14 @@ struct MCPServer {
                     "body": ["type": "string", "description": "Plain-text body"],
                     "from_account": [
                         "type": "string",
-                        "description": "Optional sending account: account name (e.g. \"Google\") or an address on it. Validated against Mail.app's mounted accounts — errors listing available accounts if there is no match, and errors if several accounts share the queried name (pass an address instead); never falls back silently."
+                        "description": "Optional sending account: name (e.g. \"Google\") or an address on it. No match: error listing accounts. Several accounts with that name: error, pass an address. Never falls back silently."
                     ],
                     "cc": ["type": "string", "description": "Cc address(es), comma-separated"],
                     "bcc": ["type": "string", "description": "Bcc address(es), comma-separated"],
                     "attachments": [
                         "type": "array",
                         "items": ["type": "string"],
-                        "description": "Optional absolute POSIX file paths to attach (~ is expanded). Each must exist or the send is aborted with the missing paths listed."
+                        "description": "Optional absolute file paths to attach (~ is expanded). Any missing path aborts the send, listing it."
                     ]
                 ],
                 "required": ["to", "subject", "body"]
@@ -235,7 +235,7 @@ struct MCPServer {
         ],
         [
             "name": "notes_list",
-            "description": "List Apple Notes — metadata only, never bodies: name, folder, modification date, hasAttachments flag, and id (for notes_read). Folder is null for shared notes (Notes refuses the container query on them). Optional case-insensitive substring filter on the note name; newest first.",
+            "description": "List Apple Notes metadata, never bodies: name, folder (null for shared notes), modification date, hasAttachments, id (for notes_read). Optional case-insensitive name filter; newest first.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -249,7 +249,7 @@ struct MCPServer {
         ],
         [
             "name": "notes_read",
-            "description": "Read one Apple Note by exact name or by id (from notes_list). If several notes share the name, errors listing candidate ids — pass \"id\" instead. Returns the HTML body, a plaintext rendering, hasAttachments, and a revision (SHA-256 of the raw HTML body) that notes_append requires as expected_revision. Read-only.",
+            "description": "Read one note by exact name or id. Returns the HTML body, a plaintext rendering, hasAttachments and revision (pass it as expected_revision to notes_append/notes_edit). Several notes with that name: errors listing their ids; pass id. Read-only.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -260,7 +260,7 @@ struct MCPServer {
         ],
         [
             "name": "notes_append",
-            "description": "Append content to the END of an existing Apple Note. Compare-and-swap: expected_revision (from a fresh notes_read) must still match or nothing is written (REVISION_MISMATCH — re-read and retry). Refuses notes with attachments (HAS_ATTACHMENTS: a body write would destroy them; there is no force flag). The previous body is backed up to ~/.mac-kit/notes-backups/ before writing. Content may be an HTML fragment or plain text (plain text is entity-escaped and wrapped in <div>s). Returns the new revision. No delete verb exists; to modify existing text use notes_edit.",
+            "description": "Append content (HTML fragment, or plain text which is escaped) to the end of an existing note. expected_revision from a fresh notes_read is required: if the note changed, nothing is written (REVISION_MISMATCH: re-read and retry). Notes with attachments are refused (HAS_ATTACHMENTS, no override). The old body is backed up to ~/.mac-kit/notes-backups/. Returns the new revision. To change existing text use notes_edit.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -280,7 +280,7 @@ struct MCPServer {
         ],
         [
             "name": "notes_edit",
-            "description": "Edit an existing Apple Note by exact-string replacement, like a code editor's edit tool: old_string must occur EXACTLY ONCE in the note's raw HTML body (tags included — notes_read first and copy exact HTML context). Zero matches → NO_MATCH; several → AMBIGUOUS (provide more context); nothing is written in either case. Same rails as notes_append: compare-and-swap on expected_revision from a fresh notes_read (REVISION_MISMATCH if the note changed), refuses notes with attachments (HAS_ATTACHMENTS — a body write would destroy them; no force flag), and the previous body is backed up to ~/.mac-kit/notes-backups/ before writing. Returns the new revision.",
+            "description": "Replace old_string with new_string in a note's raw HTML body (tags included: copy it from notes_read). old_string must occur exactly once, else NO_MATCH or AMBIGUOUS (add context) and nothing is written. expected_revision from a fresh notes_read is required (REVISION_MISMATCH: re-read and retry). Notes with attachments are refused (HAS_ATTACHMENTS, no override). The old body is backed up to ~/.mac-kit/notes-backups/. Returns the new revision.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -304,7 +304,7 @@ struct MCPServer {
         ],
         [
             "name": "notes_create",
-            "description": "Create a new Apple Note with a title and content (HTML fragment or plain text — plain text is entity-escaped and wrapped in <div>s) in a folder (default \"Notes\"). Always safe: never touches existing notes. Returns the new note's name, id, and revision.",
+            "description": "Create a new note with a title and content (HTML fragment, or plain text which is escaped) in a folder (default \"Notes\"). Never touches existing notes. Returns the new note's name, id and revision.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -317,7 +317,7 @@ struct MCPServer {
         ],
         [
             "name": "mail_archive",
-            "description": "Move one or more messages OUT of the INBOX to the account's archive (Archive mailbox for standard IMAP; \"All Mail\" for Gmail, which just drops the INBOX label). Reversible — never deletes. Ids are the [id] values from mail_search/mail_unread. Returns a per-id status: OK, ERROR, AMBIGUOUS (Mail.app index contradicts itself; check in Gmail), UNKNOWN (state could not be determined) or, Gmail only, HEALED (Gmail ignored the first copy out of Trash and the second worked: the message is in All Mail now; the line names the local-only row the ignored copy left, which is not a server copy). Only OK is a clean success. Gmail messages take about 12s each and are judged from Mail.app's local index: OK means it shows the message in All Mail, acknowledged by the server, and not in INBOX or Trash. If one message's archive cannot be confirmed, the rest of the batch is not attempted (UNKNOWN, nothing changed). A Gmail archive passes through Trash; one that is cut short there (Gmail slow to confirm the Trash copy — waited for up to 150s — or the call killed) is recorded in ~/.mac-kit/mail-archive-pending.json, and every mail_archive call first finishes such earlier archives: their lines come first, under their own heading, as [pending <original id>] HEALED (now in All Mail), PENDING (not yet in a state that can be finished; nothing touched) or UNKNOWN/ERROR (a finish was tried and not confirmed — then this call's own ids are not attempted). A message that ended up in \"Recovered Messages\" is an ERROR (see mail_rescue_recovered).",
+            "description": "Move messages out of INBOX into the archive (Gmail: All Mail). Reversible, never deletes. ids from mail_search/mail_unread; calls run one at a time, ~12s per Gmail message. Per-id status: OK is the only clean success. HEALED (Gmail) = archived after a repair; the leftover row it names is local-only. ERROR/AMBIGUOUS/UNKNOWN = not confirmed: check Gmail (mail_search for an All Mail copy) before retrying. After one unconfirmed message the rest of the batch is skipped (UNKNOWN, unchanged). Each call first finishes earlier interrupted Gmail archives ([pending <id>] lines, listed first); if one fails, this call's ids are skipped. Ended in Recovered Messages = ERROR: check Gmail, then mail_rescue_recovered.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -335,7 +335,7 @@ struct MCPServer {
         ],
         [
             "name": "mail_rescue_recovered",
-            "description": "Gmail messages Mail.app quarantined in the local \"Recovered Messages (Google)\" mailbox (e.g. after a mail_archive timeout). Default is a DRY RUN that moves nothing: lists the messages (optional since/subject/limit/id filters) with id, Message-ID, date, subject and whether each is eligible to move, with the reason if not. apply: true moves EXACTLY ONE message — the one named by \"id\", which must still carry the \"message_id\" the dry run printed — back to [Gmail]/All Mail; apply without both is rejected, and since/subject/limit are not accepted with apply. Never deletes; never touches INBOX, Trash or any other message. The result is judged from Mail.app's LOCAL index (Message-ID + Date fingerprint, one-query snapshots): MOVED_LOCALLY (gone from Recovered, exactly one new All Mail copy, nothing in Trash — the same state on two looks at least 5s apart), STILL_IN_RECOVERED (with the reason), or UNKNOWN (including a timed-out move or a state that did not settle within 30s). MOVED_LOCALLY means the local index shows it in All Mail; this does not mean the Gmail server has synced it.",
+            "description": "Gmail messages Mail.app quarantined in the local \"Recovered Messages (Google)\" mailbox (e.g. after a mail_archive timeout). Default is a dry run that moves nothing: lists id, Message-ID, date, subject and whether each is eligible to move (and why not). apply: true moves exactly one message, named by id plus the message_id the dry run printed, back to All Mail. Never deletes. Result: MOVED_LOCALLY (the local index shows it in All Mail; Gmail may not have synced yet), STILL_IN_RECOVERED (with the reason) or UNKNOWN.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -344,7 +344,7 @@ struct MCPServer {
                     "apply": ["type": "boolean", "description": "true to move the one message named by id (default false = dry run)"],
                     "since": ["type": "string", "description": "Dry run only: messages received on/after this ISO date, e.g. \"2026-11-01\""],
                     "subject": ["type": "string", "description": "Dry run only: case-insensitive substring the subject must contain"],
-                    "limit": ["type": "integer", "description": "Dry run only: max messages to list (default 50, must be at least 1)"]
+                    "limit": ["type": "integer", "description": "Dry run only: max messages to list (default 50, at least 1)"]
                 ]
             ]
         ]

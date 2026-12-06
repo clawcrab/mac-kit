@@ -1691,6 +1691,38 @@ struct SelfTestCommand: ParsableCommand {
                     && !rescueScript.contains("job.account)") && !rescueScript.contains("=== 'All Mail'"),
                 "mail_rescue_recovered script pins account by id and All Mail by full path, not by name")
 
+        // MARK: MCP tool descriptions
+        //
+        // Every description is sent to the model on every session, so they stay
+        // short (the long notes live in docs/tools.md) — but the constraints a
+        // caller has to act on must stay in them.
+        var toolDescriptions: [String: String] = [:]
+        for tool in MCPServer.toolDefinitions {
+            guard let name = tool["name"] as? String, let description = tool["description"] as? String else {
+                t.check(false, "tool definition has a name and a description"); continue
+            }
+            toolDescriptions[name] = description
+            let limit = name == "mail_archive" ? 750 : 550
+            t.check(description.count <= limit, "\(name) description is at most \(limit) characters (is \(description.count))")
+        }
+        let requiredPhrases: [String: [String]] = [
+            "mail_archive": ["never deletes", "OK is the only clean success", "HEALED", "UNKNOWN", "before retrying",
+                             "rest of the batch is skipped", "[pending <id>]", "mail_rescue_recovered"],
+            "mail_rescue_recovered": ["dry run", "moves nothing", "apply: true", "exactly one", "message_id",
+                                      "MOVED_LOCALLY", "STILL_IN_RECOVERED", "UNKNOWN", "Never deletes"],
+            "mail_send": ["from_account", "never silently sends from another address", "attachment path aborts"],
+            "notes_append": ["expected_revision", "REVISION_MISMATCH", "HAS_ATTACHMENTS", "notes-backups"],
+            "notes_edit": ["exactly once", "NO_MATCH", "AMBIGUOUS", "expected_revision", "REVISION_MISMATCH",
+                           "HAS_ATTACHMENTS", "notes-backups"],
+            "notes_read": ["revision", "expected_revision"],
+        ]
+        for (name, phrases) in requiredPhrases {
+            let description = toolDescriptions[name] ?? ""
+            for phrase in phrases {
+                t.check(description.contains(phrase), "\(name) description keeps \"\(phrase)\"")
+            }
+        }
+
         try t.finish()
     }
 }
