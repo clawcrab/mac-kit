@@ -211,7 +211,7 @@ struct MCPServer {
         ],
         [
             "name": "mail_send",
-            "description": "Send an email through Mail.app immediately (no draft). from_account picks the sending account by name or address; without it Mail's default account is used. A from_account that matches no account, or several, is an error listing the accounts: it never silently sends from another address. Any missing attachment path aborts the send. Needs Automation permission for Mail.",
+            "description": "Send an email through Mail.app immediately (no draft). from_account picks the sending account by name or address; without it Mail's default account is used. A from_account that matches no account, or a name shared by several accounts, is an error listing the accounts: it never silently sends from another address. Any missing attachment path aborts the send. Needs Automation permission for Mail.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -317,7 +317,7 @@ struct MCPServer {
         ],
         [
             "name": "mail_archive",
-            "description": "Move messages out of INBOX into the archive (Gmail: All Mail). Reversible, never deletes. ids from mail_search/mail_unread; calls run one at a time, ~12s per Gmail message. Per-id status: OK is the only clean success (Gmail: Mail.app's local index shows one server-acknowledged copy, in All Mail only). HEALED (Gmail) = archived after a repair; the leftover row it names is local-only. ERROR/AMBIGUOUS/UNKNOWN = refused untouched or not confirmed, the line says which: check Gmail (mail_search for an All Mail copy) before retrying. Once a message has left INBOX without OK (HEALED included), the rest of the batch is not attempted (UNKNOWN, nothing changed). Each call first tries to finish earlier interrupted Gmail archives ([pending <id>] lines, listed first; PENDING = left for later); if a finish is attempted and not clean, this call's ids are not attempted. Ended in Recovered Messages = ERROR: check Gmail, then mail_rescue_recovered.",
+            "description": "Archive messages out of INBOX (Gmail: into All Mail). Reversible, never deletes. ids from mail_search/mail_unread; calls run one at a time, ~12s per Gmail message. Per-id status: OK is the only clean success (Gmail: Mail.app's local index shows one server-acknowledged copy, in All Mail only). HEALED (Gmail) = archived after a repair; the leftover row it names is local-only. ERROR/AMBIGUOUS/UNKNOWN = refused untouched or not confirmed (see the line): check Gmail (mail_search for an All Mail copy) before retrying. Once a Gmail message has left INBOX without OK (HEALED included), the rest of the batch is not attempted (UNKNOWN, untouched). Each call first tries to finish earlier interrupted Gmail archives ([pending <id>] lines, listed first; PENDING = not finished, may need a hand fix); if a finish is attempted and not clean, this call's ids are not attempted. Stuck in Recovered Messages = ERROR: check Gmail, then mail_rescue_recovered.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
