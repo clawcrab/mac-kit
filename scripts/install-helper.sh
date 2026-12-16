@@ -52,7 +52,13 @@ binary="$(swift build -c release --show-bin-path)/mac-kit"
 mkdir -p "$(dirname "$dest")"
 # Assembled next to its final place, so the last step is a plain rename.
 staging="$(mktemp -d "$(dirname "$dest")/.mac-kit-helper.XXXXXX")"
-trap 'rm -rf "$staging"' EXIT
+# Whatever interrupts the swap below, the old helper goes back before the cleanup.
+cleanup() {
+  if [ -e "$staging/old.app" ] && [ ! -e "$dest" ]; then mv "$staging/old.app" "$dest" || return; fi
+  rm -rf "$staging"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 app="$staging/new.app"
 mkdir -p "$app/Contents/MacOS"
 cp "$binary" "$app/Contents/MacOS/mac-kit"
@@ -67,11 +73,7 @@ fi
 codesign --verify --strict "$app"
 
 if [ -e "$dest" ]; then mv "$dest" "$staging/old.app"; fi
-if ! mv "$app" "$dest"; then
-  if [ -e "$staging/old.app" ]; then mv "$staging/old.app" "$dest"; fi
-  echo "could not install $dest; the old helper is back in place" >&2
-  exit 1
-fi
+mv "$app" "$dest"
 
 echo "Installed $dest"
 if [ "$identity" = "-" ]; then

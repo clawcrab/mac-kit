@@ -191,7 +191,7 @@ func askCalendarHelper(_ request: [String: Any], changesData: Bool, replyTimeout
     }
 
     let body = try JSONSerialization.data(withJSONObject: request.merging(
-        ["protocol": calendarHelperProtocol, "caller": executableForShell]) { $1 })
+        ["protocol": calendarHelperProtocol, "caller": executableForShell, "timeout": replyTimeout]) { $1 })
     let deadline = Date().addingTimeInterval(replyTimeout)
     guard peer.send(body, by: deadline), let data = peer.receive(by: deadline),
           let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -229,10 +229,14 @@ func calendarToolResult(_ name: String, _ args: [String: Any]) -> [String: Any] 
 
 // MARK: - Helper side
 
+private func speaksSameProtocol(_ request: [String: Any]) -> Bool {
+    (request["protocol"] as? NSNumber)?.intValue == calendarHelperProtocol
+}
+
 /// Answers one request. Everything but the prompts, so self-test can run it.
 func calendarHelperReply(_ request: [String: Any], store: CalendarStore) -> [String: Any] {
     func reply(_ error: CalendarToolError) -> [String: Any] { ["error": ["code": error.code, "message": error.message]] }
-    guard (request["protocol"] as? NSNumber)?.intValue == calendarHelperProtocol else {
+    guard speaksSameProtocol(request) else {
         return reply(.init(code: "helper_outdated", message: "mac-kit Helper and mac-kit are from different versions. Nothing was changed. \(reinstall)"))
     }
     guard let tool = request["tool"] as? String else {
@@ -263,9 +267,13 @@ struct HelperCommand: AsyncParsableCommand {
         let peer = try UnixSocket.connect(to: socket)
         guard let data = peer.receive(by: Date().addingTimeInterval(10)),
               let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        // Gone before the caller stops waiting, so a stalled call can't make its
+        // change after the caller has been told to check and try again.
+        let timeout = (request["timeout"] as? NSNumber)?.doubleValue ?? 30
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout * 0.9) { _exit(1) }
         let store = EventKitStore()
         var failures: [String: String] = [:]
-        if request["request_access"] as? Bool == true {
+        if request["request_access"] as? Bool == true, speaksSameProtocol(request) {
             for domain in CalendarDomain.allCases where [.notDetermined, .writeOnly].contains(store.access(domain)) {
                 do { try await store.requestAccess(domain) } catch { failures[domain.rawValue] = error.localizedDescription }
             }

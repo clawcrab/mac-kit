@@ -202,13 +202,13 @@ Every occurrence of a recurring event in the range is its own entry. System-gene
 
 **Arguments:** `title`, `start` (required), `end`, `calendar_id`, `location`, `notes`, `alert_minutes_before`
 
-Returns `id` and `occurrence_start`. Dates make an all-day event (`end` defaults to the start day); times need an `end`. EventKit can't invite people, and mac-kit doesn't create recurring events.
+Returns `id` and `occurrence_start`. Dates make an all-day event (`end` defaults to the start day); times need an `end`. EventKit can't invite people, and mac-kit doesn't create recurring events. Fractions of a second are dropped.
 
 ## `event_update`
 
 **Arguments:** `id`, `occurrence_start` (required), `span` (`this` by default, or `future`), `title`, `start`, `end`, `location`, `notes`, `confirm`
 
-All occurrences of a recurring event share an `id`; `occurrence_start` picks one and has to match its current start exactly. If the event has moved since it was read, the answer is `not_found` and nothing changes. A new `start` alone keeps the length. An event with attendees and no known organizer counts as someone else's. Use the returned `id` and `occurrence_start` afterwards: both can change.
+All occurrences of a recurring event share an `id`; `occurrence_start` picks one and has to match its current start exactly. If the event has moved since it was read, the answer is `not_found` and nothing changes. A new `start` alone keeps the length; from a time to a date it becomes a one-day event, and from a date to a time it needs an `end`. Notes are replaced whole, and refused when the old ones are longer than `full_notes` returns (`""` still clears them). An event with attendees and no known organizer counts as someone else's. Use the returned `id` and `occurrence_start` afterwards: both can change.
 
 Changes to a meeting the owner organizes don't need `confirm`, but the calendar server may notify the guests.
 
@@ -228,7 +228,7 @@ Changes to a meeting the owner organizes don't need `confirm`, but the calendar 
 
 **Arguments:** `status` (`open` by default, or `completed`), `start`, `end`, `query`, `list_ids[]`, `limit` (default 5), `full_notes`
 
-`reminders`: `id`, `title`, `list`, `completed`, and when set `due`, `priority`, `notes`, `completed_at`, `recurring`. `start` and `end` go by due time for open reminders (undated ones are then left out) and by completion time for completed ones. EventKit doesn't expose subtasks, tags, flags or sections.
+`reminders`: `id`, `title`, `list`, `completed`, and when set `due`, `priority`, `notes`, `completed_at`, `recurring`. `start` and `end` go by due time for open reminders (undated ones are then left out) and by completion time for completed ones (the few that were completed without a recorded time are left out too). EventKit doesn't expose subtasks, tags, flags or sections.
 
 ## `reminder_create`
 
@@ -240,7 +240,7 @@ A `due` date sets no alert; a `due` time also sets an alert at that time.
 
 **Arguments:** `id` (required), `title`, `due`, `priority`, `notes`, `completed`, `list_id`
 
-A new `due` replaces the old alerts (location alerts stay); `""` clears it, except on a repeating reminder, which needs one.
+A new `due` time moves the alerts along with it; a date or `""` removes them (location alerts stay). `""` clears the due date, except on a repeating reminder, which needs one.
 
 ## `reminder_delete`
 

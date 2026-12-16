@@ -104,6 +104,12 @@ final class EventKitStore: CalendarStore, @unchecked Sendable {
         event.endDate = when.end
     }
 
+    /// Saving an event that has no changes returns NO without an error, which
+    /// Swift turns into a thrown placeholder. The event is as asked: no failure.
+    static func ignoringNoChange(_ save: () throws -> Void) throws {
+        do { try save() } catch where (error as NSError).domain == "Foundation._GenericObjCError" {}
+    }
+
     private func item<T>(_ handle: AnyObject?) throws -> T {
         guard let item = handle as? T else { throw CalendarToolError(code: "failed", message: "Lost track of that item; nothing was changed.") }
         return item
@@ -128,7 +134,7 @@ final class EventKitStore: CalendarStore, @unchecked Sendable {
         if let when = changes.when { apply(when, to: event) }
         if let location = changes.location { event.location = location.isEmpty ? nil : location }
         if let notes = changes.notes { event.notes = notes.isEmpty ? nil : notes }
-        try store.save(event, span: span == .this ? .thisEvent : .futureEvents, commit: true)
+        try Self.ignoringNoChange { try store.save(event, span: span == .this ? .thisEvent : .futureEvents, commit: true) }
         return record(event)
     }
 
@@ -207,8 +213,7 @@ final class EventKitStore: CalendarStore, @unchecked Sendable {
         if let notes = changes.notes { reminder.notes = notes.isEmpty ? nil : notes }
         if let listID = changes.listID { reminder.calendar = try calendar(listID, .reminder) }
         if let change = changes.due {
-            // The old alert belongs to the old time. Location alerts stay.
-            for alarm in reminder.alarms ?? [] where alarm.structuredLocation == nil { reminder.removeAlarm(alarm) }
+            moveAlerts(of: reminder, to: change)
             switch change {
             case .clear:
                 reminder.startDateComponents = nil
@@ -218,10 +223,27 @@ final class EventKitStore: CalendarStore, @unchecked Sendable {
                 // A start later than the new due date would be refused.
                 if reminder.startDateComponents != nil { reminder.startDateComponents = fields }
                 reminder.dueDateComponents = fields
-                if case .time(let time) = due { reminder.addAlarm(EKAlarm(absoluteDate: time)) }
             }
         }
         if let completed = changes.completed, completed != reminder.isCompleted { reminder.isCompleted = completed }
+    }
+
+    /// A due time has an alert at that time; other alerts the owner set keep
+    /// their distance to it. Without a due time there are no time alerts.
+    /// Location alerts always stay.
+    private func moveAlerts(of reminder: EKReminder, to change: ReminderChanges.DueChange) {
+        let timeAlerts = (reminder.alarms ?? []).filter { $0.structuredLocation == nil }
+        guard case .set(.time(let new)) = change else { return timeAlerts.forEach(reminder.removeAlarm) }
+        if case .time(let old)? = Self.due(reminder.dueDateComponents) {
+            for alarm in timeAlerts {
+                guard let date = alarm.absoluteDate else { continue } // relative ones move by themselves
+                reminder.removeAlarm(alarm)
+                let distance = date.timeIntervalSince(old)
+                if abs(distance) >= 1 { reminder.addAlarm(EKAlarm(absoluteDate: new.addingTimeInterval(distance))) }
+            }
+        }
+        let alreadySet = (reminder.alarms ?? []).contains { $0.absoluteDate == new }
+        if !alreadySet { reminder.addAlarm(EKAlarm(absoluteDate: new)) }
     }
 
     func createReminder(_ fields: ReminderChanges, listID: String) throws -> ReminderRecord {

@@ -169,7 +169,8 @@ func runCalendarSelfTests(_ t: SelfTestRun) {
 
     fails("calendar_events", ["start": "2026-03-02"], "invalid_args", "events without end")
     fails("calendar_events", ["start": "2026-03-02", "end": "2026-03-01"], "invalid_args", "events with end before start")
-    fails("calendar_events", ["start": "2026-01-01", "end": "2027-06-01"], "invalid_args", "events over more than a year")
+    t.check(call("calendar_events", ["start": "2026-01-01", "end": "2027-01-02"])["error"] == nil, "a range of 366 days is allowed")
+    fails("calendar_events", ["start": "2026-01-01", "end": "2027-01-03"], "invalid_args", "events over more than a year")
     fails("calendar_events", ["start": "2026-03-02", "end": "2026-03-03", "calendar_ids": ["nope"]], "not_found", "unknown calendar")
     fails("calendar_events", ["start": "2026-03-02", "end": "2026-03-03", "limit": 0], "invalid_args", "limit 0")
     fails("calendar_events", ["start": "2026-03-02", "end": "2026-03-03", "calendar": "home"], "invalid_args", "misspelled argument")
@@ -215,6 +216,11 @@ func runCalendarSelfTests(_ t: SelfTestRun) {
     _ = call("event_update", tripKey.merging(["end": "2026-03-03"]) { $1 })
     t.equal(store.lastWhen?.start, at("2026-03-03"), "changing only the end keeps the start")
     fails("event_update", tripKey.merging(["start": "2026-03-07T10:00:00-08:00"]) { $1 }, "invalid_args", "all-day to timed without end")
+
+    let tripIndex = store.eventRecords.firstIndex { $0.id == "trip" }!
+    store.eventRecords[tripIndex].notes = String(repeating: "n", count: 5001)
+    fails("event_update", tripKey.merging(["notes": "short"]) { $1 }, "not_editable", "replacing notes too long to read")
+    t.equal(call("event_update", tripKey.merging(["notes": ""]) { $1 })["status"] as? String, "updated", "long notes can be cleared")
 
     // MARK: Confirmations
 
@@ -366,6 +372,10 @@ func runCalendarSelfTests(_ t: SelfTestRun) {
     t.equal(eventKit.record(reminder).due, .time(noon), "a due time reads back")
     setDue(.set(.time(noon.addingTimeInterval(3600))))
     t.equal(reminder.alarms?.compactMap(\.absoluteDate) ?? [], [noon.addingTimeInterval(3600)], "a new due time replaces the alert")
+    // The owner's own alert, 30 minutes before.
+    reminder.addAlarm(EKAlarm(absoluteDate: noon.addingTimeInterval(1800)))
+    setDue(.set(.time(noon)))
+    t.equal(Set(reminder.alarms?.compactMap(\.absoluteDate) ?? []), [noon, noon.addingTimeInterval(-1800)], "other alerts keep their distance")
     let today = CalendarClock(timeZone: .current).calendar.startOfDay(for: noon)
     setDue(.set(.day(today)))
     t.equal(reminder.alarms?.count ?? 0, 0, "a due date has no alert")
@@ -373,4 +383,9 @@ func runCalendarSelfTests(_ t: SelfTestRun) {
     t.equal(eventKit.record(reminder).due, .day(today), "a due date reads back")
     setDue(.clear)
     t.equal(eventKit.record(reminder).due, nil, "clearing the due date")
+
+    // What Swift throws for a NO without an error.
+    let noChange = NSError(domain: "Foundation._GenericObjCError", code: 0)
+    t.check((try? EventKitStore.ignoringNoChange { throw noChange }) != nil, "saving an unchanged event is no failure")
+    t.check((try? EventKitStore.ignoringNoChange { throw NSError(domain: EKErrorDomain, code: 1) }) == nil, "a refused save is one")
 }

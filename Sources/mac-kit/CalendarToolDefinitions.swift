@@ -49,11 +49,11 @@ let calendarToolDefinitions: [[String: Any]] = [
             "alert_minutes_before": ["type": "integer", "description": "Alert this many minutes before the start"]
          ], required: ["title", "start"]),
     tool("event_update",
-         "Change an event; pass only the fields to change. A new start alone keeps the length. If others are invited and the owner isn't the organizer, nothing happens without confirm: true: you get the event back to show the owner, and may pass confirm only once the owner personally said yes. Guests may be notified of changes to the owner's own meetings.",
+         "Change an event; pass only the fields to change. A new start in the same format keeps the length. If others are invited and the owner isn't the organizer, nothing happens without confirm: true: you get the event back to show the owner, and may pass confirm only once the owner personally said yes. Guests may be notified of changes to the owner's own meetings.",
          [
             "id": eventID, "occurrence_start": occurrence, "span": span,
             "title": text("New title"),
-            "start": text("ISO 8601 with offset, or YYYY-MM-DD (makes it all-day)"),
+            "start": text("ISO 8601 with offset, or YYYY-MM-DD (all-day). Switching between the two needs end too, or becomes one day"),
             "end": text("Same format as start"),
             "location": text("\"\" clears"),
             "notes": text("Replaces all notes (read them with full_notes first); \"\" clears"),
@@ -87,7 +87,7 @@ let calendarToolDefinitions: [[String: Any]] = [
          [
             "id": text("From reminder_search"),
             "title": text("New title"),
-            "due": text("YYYY-MM-DD (no alert), ISO 8601 with offset (alerts at that time), or \"\" to clear. Replaces the old alert"),
+            "due": text("YYYY-MM-DD (no alert), ISO 8601 with offset (alerts at that time), or \"\" to clear. Alerts move along"),
             "priority": priority,
             "notes": text("Replaces all notes (read them with full_notes first); \"\" clears"),
             "completed": ["type": "boolean", "description": "true completes it, false reopens it"],

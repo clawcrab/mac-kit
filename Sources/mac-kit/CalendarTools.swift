@@ -294,9 +294,10 @@ struct CalendarTools {
     private func calendarEvents(_ raw: [String: Any]) throws -> [String: Any] {
         let args = try CalendarArguments(raw, allowed: ["start", "end", "query", "calendar_ids", "limit", "full_notes"])
         let start = clock.bound(try clock.parse(args.requiredString("start"), "start"), isEnd: false)
-        let end = clock.bound(try clock.parse(args.requiredString("end"), "end"), isEnd: true)
+        let lastMoment = try clock.parse(args.requiredString("end"), "end")
+        let end = clock.bound(lastMoment, isEnd: true)
         guard end > start else { throw CalendarToolError.invalid("\"end\" must be after \"start\".") }
-        guard let latest = clock.calendar.date(byAdding: .day, value: maxRangeDays, to: start), end <= latest else {
+        guard let latest = clock.calendar.date(byAdding: .day, value: maxRangeDays, to: start), clock.bound(lastMoment, isEnd: false) <= latest else {
             throw CalendarToolError.invalid("The range may be at most \(maxRangeDays) days.")
         }
         let query = try args.nonEmptyString("query")
@@ -453,6 +454,7 @@ struct CalendarTools {
         let event = try find()
         let calendars = store.eventCalendars()
         try requireWritable(event, calendars)
+        try requireReadableNotes(event.notes, replacedBy: changes.notes)
         if start != nil || end != nil { changes.when = try moved(event, start: start, end: end) }
         // Someone else's invitation. No known organizer counts as someone else.
         if event.attendeeCount > 0, event.organizerIsOwner != true, !confirmed {
@@ -604,6 +606,7 @@ struct CalendarTools {
 
         let lists = store.reminderLists()
         let reminder = try findReminder(id, lists)
+        try requireReadableNotes(reminder.notes, replacedBy: changes.notes)
         if let listID = changes.listID { _ = try target(listID, fallback: nil, in: lists, listedBy: "reminder_lists") }
         if case .clear? = changes.due, reminder.recurring {
             throw CalendarToolError.invalid("A repeating reminder needs a due date.")
@@ -630,6 +633,13 @@ struct CalendarTools {
     }
 
     // MARK: Shared
+
+    /// Notes are replaced whole, so a caller who can't have read all of them
+    /// would drop the rest without knowing. Clearing them is a clear choice.
+    private func requireReadableNotes(_ old: String?, replacedBy new: String?) throws {
+        guard let old, let new, !new.isEmpty, old.count > maxFullNotesLength else { return }
+        throw CalendarToolError(code: "not_editable", message: "The notes are \(old.count) characters, more than full_notes returns, so replacing them would lose text. The owner can edit them in the app. Nothing was changed.")
+    }
 
     private func clip(_ text: String, _ length: Int) -> String {
         text.count > length ? text.prefix(length) + "..." : text
