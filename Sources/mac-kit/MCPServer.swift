@@ -348,7 +348,7 @@ struct MCPServer {
                 ]
             ]
         ]
-    ]
+    ] + calendarToolDefinitions
 
     func run() async {
         do {
@@ -401,6 +401,8 @@ struct MCPServer {
     func callTool(params: [String: Any]) async -> [String: Any] {
         let name = params["name"] as? String ?? ""
         let args = params["arguments"] as? [String: Any] ?? [:]
+        // Their results and errors are JSON, made by mac-kit Helper.app.
+        if CalendarTools.toolNames.contains(name) { return calendarToolResult(name, args) }
         do {
             let text: String
             switch name {

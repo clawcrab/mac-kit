@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.clawcrab.mac-kit.helper</string>
+	<key>CFBundleName</key>
+	<string>mac-kit Helper</string>
+	<key>CFBundleDisplayName</key>
+	<string>mac-kit Helper</string>
+	<key>CFBundleExecutable</key>
+	<string>mac-kit</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>mac-kit reads, adds and changes calendar events when your MCP client asks it to.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>mac-kit reads, adds and changes reminders when your MCP client asks it to.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>mac-kit reads, adds and changes calendar events when your MCP client asks it to.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>mac-kit reads, adds and changes reminders when your MCP client asks it to.</string>
+</dict>
+</plist>

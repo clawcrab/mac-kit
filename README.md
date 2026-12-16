@@ -1,8 +1,8 @@
 # mac-kit
 
-Native macOS system capabilities exposed as [MCP](https://modelcontextprotocol.io) tools: Apple Maps (MapKit / CoreLocation), Safari browser automation, on-device OCR (Vision framework), Apple Mail (local index reads + sending via Mail.app), and Apple Notes (guarded read/append/edit/create via Notes.app). A single small executable that works both as an MCP stdio server and as a plain CLI for debugging.
+Native macOS system capabilities exposed as [MCP](https://modelcontextprotocol.io) tools: Apple Maps (MapKit / CoreLocation), Safari browser automation, on-device OCR (Vision framework), Apple Mail (local index reads + sending via Mail.app), Apple Notes (guarded read/append/edit/create via Notes.app), and Calendar and Reminders (EventKit). A single small executable that works both as an MCP stdio server and as a plain CLI for debugging.
 
-No API keys, no location permission, no entitlements — all inputs are explicit strings, resolved through Apple's public MapKit/CLGeocoder/Vision APIs and Safari's AppleScript interface.
+No API keys, no location permission, no entitlements; only Calendar and Reminders need a macOS privacy permission, held by [a small helper app](#calendar-and-reminders). For everything else, all inputs are explicit strings, resolved through Apple's public MapKit/CLGeocoder/Vision APIs and Safari's AppleScript interface.
 
 ## Requirements
 
@@ -124,13 +124,31 @@ Write-back normalization: Notes exports headings/styled runs as consecutive iden
 
 Content (`append`/`create`) may be an HTML fragment or plain text — plain text is entity-escaped and wrapped one `<div>` per line. `notes_edit` matches against the raw HTML body (tags included): `notes_read` first and copy exact HTML context. Folder is reported as null for shared notes (Notes raises -1700 on their `container` query).
 
+## Calendar and Reminders
+
+EventKit needs the owner's permission, and macOS gives it to the process *responsible* for the caller: for an MCP server that is the program that started it (node, an editor, a terminal), which usually can't even ask. So all EventKit work runs in **mac-kit Helper.app**, a small app around the same binary. It is started through LaunchServices once per call, which makes it responsible for itself: the permission is its own, whatever runs `mac-kit serve` and however that gets upgraded.
+
+```sh
+scripts/install-helper.sh --sign "Apple Development: You (TEAMID1234)"   # builds, signs, installs to ~/Applications
+.build/release/mac-kit permissions request                               # two macOS prompts: click Allow Full Access
+.build/release/mac-kit permissions status                                # never prompts
+```
+
+- **Signing.** Pick a certificate from `security find-identity -v -p codesigning` (also settable as `MAC_KIT_SIGN_IDENTITY`). macOS ties the permission to the bundle id and the certificate, so it survives rebuilds; later runs of the script reuse the installed helper's certificate. Without a certificate, leave `--sign` out: the ad hoc signature works, but macOS asks again after every rebuild.
+- **Updating.** Run `scripts/install-helper.sh` again after updating mac-kit. A helper whose protocol no longer matches refuses with `helper_outdated` and changes nothing.
+- **Location.** `~/Applications/mac-kit Helper.app`, or `MAC_KIT_HELPER` (set it for `mac-kit serve` too).
+- **No hanging.** Tools only read the permission status. Without access they return `permission_not_requested` or `access_denied` and the next step at once; only `permissions request` ever shows a prompt.
+- **Trust.** Any program already running as you can start the helper and use its access, as with any command-line tool that holds a permission. Remove access in System Settings > Privacy & Security > Calendars / Reminders.
+
+Any tool can be tried from a shell: `mac-kit call calendar_events '{"start": "2026-03-02", "end": "2026-03-08"}'`.
+
 ## MCP server
 
 ```sh
 mac-kit serve
 ```
 
-Speaks MCP over stdio (newline-delimited JSON-RPC 2.0). Exposes twenty-one tools; [docs/tools.md](docs/tools.md) has the full notes on each (results, failure states, how the Gmail archive works):
+Speaks MCP over stdio (newline-delimited JSON-RPC 2.0). Exposes thirty-one tools; [docs/tools.md](docs/tools.md) has the full notes on each (results, failure states, how the Gmail archive works):
 
 | Tool | Arguments | Summary |
 | --- | --- | --- |
@@ -155,6 +173,16 @@ Speaks MCP over stdio (newline-delimited JSON-RPC 2.0). Exposes twenty-one tools
 | [`notes_append`](docs/tools.md#notes_append) | `name`/`id`, `content`, `expected_revision` (required) | Appends to a note (revision check, refuses notes with attachments) |
 | [`notes_edit`](docs/tools.md#notes_edit) | `name`/`id`, `old_string`, `new_string`, `expected_revision` (required) | Exact-string edit of a note's HTML (revision check) |
 | [`notes_create`](docs/tools.md#notes_create) | `title`, `content` (required), `folder` (default "Notes") | Creates a new note |
+| [`calendar_list`](docs/tools.md#calendar_list) | — | Calendars with ids; marks the ones macOS fills by itself |
+| [`calendar_events`](docs/tools.md#calendar_events) | `start`, `end` (required), `query`, `calendar_ids[]`, `limit` (default 5), `full_notes` | Events in a time range, recurring ones expanded |
+| [`event_create`](docs/tools.md#event_create) | `title`, `start` (required), `end` (required with a time), `calendar_id`, `location`, `notes`, `alert_minutes_before` | Creates an event |
+| [`event_update`](docs/tools.md#event_update) | `id`, `occurrence_start` (required), `span`, `title`, `start`, `end`, `location`, `notes`, `confirm` | Changes an event; someone else's invitation needs `confirm: true` |
+| [`event_delete`](docs/tools.md#event_delete) | `id`, `occurrence_start` (required), `span`, `confirm` | Deletes an event; without `confirm: true` only shows it |
+| [`reminder_lists`](docs/tools.md#reminder_lists) | — | Reminder lists with ids |
+| [`reminder_search`](docs/tools.md#reminder_search) | `status`, `start`, `end`, `query`, `list_ids[]`, `limit` (default 5), `full_notes` | Open or completed reminders |
+| [`reminder_create`](docs/tools.md#reminder_create) | `title` (required), `due`, `list_id`, `priority`, `notes` | Creates a reminder; a due time alerts, a due date doesn't |
+| [`reminder_update`](docs/tools.md#reminder_update) | `id` (required), `title`, `due`, `priority`, `notes`, `completed`, `list_id` | Changes or completes a reminder |
+| [`reminder_delete`](docs/tools.md#reminder_delete) | `id` (required), `confirm` | Deletes a reminder; without `confirm: true` only shows it |
 
 ### Wiring into an MCP client
 
