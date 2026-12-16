@@ -373,9 +373,12 @@ func runCalendarSelfTests(_ t: SelfTestRun) {
     setDue(.set(.time(noon.addingTimeInterval(3600))))
     t.equal(reminder.alarms?.compactMap(\.absoluteDate) ?? [], [noon.addingTimeInterval(3600)], "a new due time replaces the alert")
     // The owner's own alert, 30 minutes before.
-    reminder.addAlarm(EKAlarm(absoluteDate: noon.addingTimeInterval(1800)))
+    let own = EKAlarm(absoluteDate: noon.addingTimeInterval(1800))
+    own.soundName = "Ping"
+    reminder.addAlarm(own)
     setDue(.set(.time(noon)))
     t.equal(Set(reminder.alarms?.compactMap(\.absoluteDate) ?? []), [noon, noon.addingTimeInterval(-1800)], "other alerts keep their distance")
+    t.equal(reminder.alarms?.compactMap(\.soundName) ?? [], ["Ping"], "and their sound")
     let today = CalendarClock(timeZone: .current).calendar.startOfDay(for: noon)
     setDue(.set(.day(today)))
     t.equal(reminder.alarms?.count ?? 0, 0, "a due date has no alert")
@@ -384,9 +387,9 @@ func runCalendarSelfTests(_ t: SelfTestRun) {
     let gregorian = CalendarClock(timeZone: .current).calendar
     func fields(_ date: Date) -> DateComponents { gregorian.dateComponents([.year, .month, .day], from: date) }
     func day(_ offset: Int) -> Date { gregorian.date(byAdding: .day, value: offset, to: today)! }
-    reminder.startDateComponents = fields(today)
+    reminder.startDateComponents = fields(day(-1))
     setDue(.set(.day(day(4))))
-    t.equal(reminder.startDateComponents?.day, fields(today).day, "an earlier start date is left alone")
+    t.equal(reminder.startDateComponents?.day, fields(day(-1)).day, "an earlier start date is left alone")
     setDue(.set(.day(day(-3))))
     t.equal(reminder.startDateComponents?.day, fields(day(-3)).day, "a start date after the new due date moves to it")
     setDue(.set(.time(noon)))

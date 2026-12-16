@@ -236,12 +236,15 @@ final class EventKitStore: CalendarStore, @unchecked Sendable {
         if case .time(let old)? = Self.due(reminder.dueDateComponents) {
             for alarm in timeAlerts {
                 guard let date = alarm.absoluteDate else { continue } // relative ones move by themselves
+                let moved = EKAlarm(absoluteDate: new.addingTimeInterval(date.timeIntervalSince(old)))
+                // copy() drops these. Setting one also decides the kind of alert.
+                if let sound = alarm.soundName { moved.soundName = sound }
+                if let address = alarm.emailAddress { moved.emailAddress = address }
                 reminder.removeAlarm(alarm)
-                let distance = date.timeIntervalSince(old)
-                if abs(distance) >= 1 { reminder.addAlarm(EKAlarm(absoluteDate: new.addingTimeInterval(distance))) }
+                reminder.addAlarm(moved)
             }
         }
-        let alreadySet = (reminder.alarms ?? []).contains { $0.absoluteDate == new }
+        let alreadySet = (reminder.alarms ?? []).contains { alarm in alarm.absoluteDate.map { abs($0.timeIntervalSince(new)) < 1 } ?? false }
         if !alreadySet { reminder.addAlarm(EKAlarm(absoluteDate: new)) }
     }
 
