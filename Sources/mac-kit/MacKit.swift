@@ -5,11 +5,12 @@ import Foundation
 struct MacKit: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "mac-kit",
-        abstract: "Native macOS system capabilities (MapKit, Safari, Vision OCR) as MCP tools and CLI commands.",
+        abstract: "Native macOS system capabilities (MapKit, Safari, Vision OCR, Mail, Notes, Calendar, Reminders) as MCP tools and CLI commands.",
         version: MCPServer.serverVersion,
         subcommands: [
             Serve.self, Search.self, Geocode.self, Eta.self, SafariCommand.self,
-            Ocr.self, MailCommand.self, NotesCommand.self, SelfTestCommand.self
+            Ocr.self, MailCommand.self, NotesCommand.self, PermissionsCommand.self,
+            CallCommand.self, HelperCommand.self, SelfTestCommand.self
         ]
     )
 }

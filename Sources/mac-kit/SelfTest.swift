@@ -1715,6 +1715,13 @@ struct SelfTestCommand: ParsableCommand {
             "notes_edit": ["exactly once", "NO_MATCH", "AMBIGUOUS", "expected_revision", "REVISION_MISMATCH",
                            "HAS_ATTACHMENTS", "notes-backups"],
             "notes_read": ["revision", "expected_revision"],
+            "calendar_list": [calendarDataWarning],
+            "calendar_events": [calendarDataWarning, "more_matches", "system-generated"],
+            "reminder_lists": [calendarDataWarning],
+            "reminder_search": [calendarDataWarning, "more_matches"],
+            "event_update": ["confirm: true", "only once the owner personally said yes"],
+            "event_delete": ["confirm: true", "only once the owner personally said yes"],
+            "reminder_delete": ["confirm: true", "only once the owner personally said yes"],
         ]
         for (name, phrases) in requiredPhrases {
             let description = toolDescriptions[name] ?? ""
@@ -1723,11 +1730,13 @@ struct SelfTestCommand: ParsableCommand {
             }
         }
 
+        runCalendarSelfTests(t)
+
         try t.finish()
     }
 }
 
-private final class SelfTestRun {
+final class SelfTestRun {
     private var passed = 0
     private var failures: [String] = []
 

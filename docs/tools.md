@@ -171,3 +171,79 @@ Exact-string edit of the body HTML; `old_string` must occur exactly once (`NO_MA
 **Arguments:** `title`, `content` (required), `folder` (default "Notes")
 
 Creates a new note (never touches existing ones); returns name, id, revision
+
+## Calendar and reminder tools
+
+The ten tools below share these rules. They need [mac-kit Helper.app](../README.md#calendar-and-reminders).
+
+- **Results are JSON**, errors too (with `isError: true`): `{"error": {"code", "message"}}`. Codes: `invalid_args`, `not_found`, `not_editable` (read-only calendar or list), `permission_not_requested`, `access_denied`, `helper_not_installed`, `helper_outdated`, `helper_failed` (it did not start; nothing was changed), `timeout`, `failed` (EventKit refused; the message is its own). After a `timeout` on a tool that changes something, the change may or may not have been made: look it up before trying again.
+- **Times** are ISO 8601 with an offset (`2026-03-01T15:00:00-08:00`) or `Z`; all-day events and reminders due on a day use `YYYY-MM-DD`. A time without an offset is refused. Where a date ends something (a range, an all-day event) it includes that whole day. Results use the Mac's time zone.
+- **Limits.** `limit` is 5 by default and at most 50; `more_matches` says how many were left out. Titles are cut at 200 characters, locations and notes at 300, with `...` added. `full_notes: true` returns notes up to 5000.
+- **Arguments are strict.** An unknown or mistyped one is an error, never ignored.
+- **`confirm`.** `event_delete`, `reminder_delete`, and `event_update` on an event with attendees that the owner doesn't organize, do nothing without `confirm: true`. They return `{"status": "confirmation_required", "executed": false, "target": {...}}` with the title and time of the item. The caller may pass `confirm: true` only after the owner personally said yes to that item. The tool can enforce the flag, not the conversation behind it.
+
+## `calendar_list`
+
+**Arguments:** —
+
+`calendars`: `id`, `title`, `source` (account), `writable`, and `system_generated: true` on calendars macOS fills by itself (Found in Mail, Found in Natural Language, Siri suggestions).
+
+EventKit has no published flag for those. mac-kit reads its unpublished ones when they exist, and otherwise goes by the English and Chinese titles.
+
+## `calendar_events`
+
+**Arguments:** `start`, `end` (required), `query`, `calendar_ids[]`, `limit` (default 5), `full_notes`
+
+`events`, earliest first: `id`, `occurrence_start`, `title`, `start`, `end`, `all_day`, `calendar`, and when they apply `location`, `notes`, `recurring`, `attendee_count` + `organizer_is_owner`, `owner_reply` (`declined`, `tentative`, `pending`), `canceled`. Plus `more_matches` and `time_zone`.
+
+Every occurrence of a recurring event in the range is its own entry. System-generated calendars are left out unless named in `calendar_ids`. The range is at most 366 days.
+
+## `event_create`
+
+**Arguments:** `title`, `start` (required), `end`, `calendar_id`, `location`, `notes`, `alert_minutes_before`
+
+Returns `id` and `occurrence_start`. Dates make an all-day event (`end` defaults to the start day); times need an `end`. EventKit can't invite people, and mac-kit doesn't create recurring events.
+
+## `event_update`
+
+**Arguments:** `id`, `occurrence_start` (required), `span` (`this` by default, or `future`), `title`, `start`, `end`, `location`, `notes`, `confirm`
+
+All occurrences of a recurring event share an `id`; `occurrence_start` picks one and has to match its current start exactly. If the event has moved since it was read, the answer is `not_found` and nothing changes. A new `start` alone keeps the length. An event with attendees and no known organizer counts as someone else's. Use the returned `id` and `occurrence_start` afterwards: both can change.
+
+Changes to a meeting the owner organizes don't need `confirm`, but the calendar server may notify the guests.
+
+## `event_delete`
+
+**Arguments:** `id`, `occurrence_start` (required), `span` (`this` by default, or `future`), `confirm`
+
+`span: "future"` removes that occurrence and all later ones; on the first occurrence, that is the whole series.
+
+## `reminder_lists`
+
+**Arguments:** —
+
+`lists`: `id`, `title`, `source`, `writable`.
+
+## `reminder_search`
+
+**Arguments:** `status` (`open` by default, or `completed`), `start`, `end`, `query`, `list_ids[]`, `limit` (default 5), `full_notes`
+
+`reminders`: `id`, `title`, `list`, `completed`, and when set `due`, `priority`, `notes`, `completed_at`, `recurring`. `start` and `end` go by due time for open reminders (undated ones are then left out) and by completion time for completed ones. EventKit doesn't expose subtasks, tags, flags or sections.
+
+## `reminder_create`
+
+**Arguments:** `title` (required), `due`, `list_id`, `priority` (`none`, `low`, `medium`, `high`), `notes`
+
+A `due` date sets no alert; a `due` time also sets an alert at that time.
+
+## `reminder_update`
+
+**Arguments:** `id` (required), `title`, `due`, `priority`, `notes`, `completed`, `list_id`
+
+A new `due` replaces the old alerts (location alerts stay); `""` clears it, except on a repeating reminder, which needs one.
+
+## `reminder_delete`
+
+**Arguments:** `id` (required), `confirm`
+
+Deleting a repeating reminder deletes all of it.
