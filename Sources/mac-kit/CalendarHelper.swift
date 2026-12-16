@@ -270,7 +270,7 @@ struct HelperCommand: AsyncParsableCommand {
         // Gone before the caller stops waiting, so a stalled call can't make its
         // change after the caller has been told to check and try again.
         let timeout = (request["timeout"] as? NSNumber)?.doubleValue ?? 30
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout * 0.9) { _exit(1) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + max(timeout * 0.9, timeout - 3)) { _exit(1) }
         let store = EventKitStore()
         var failures: [String: String] = [:]
         if request["request_access"] as? Bool == true, speaksSameProtocol(request) {

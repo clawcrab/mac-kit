@@ -381,6 +381,20 @@ func runCalendarSelfTests(_ t: SelfTestRun) {
     t.equal(reminder.alarms?.count ?? 0, 0, "a due date has no alert")
     t.equal(reminder.dueDateComponents?.hour, nil, "a due date has no hour")
     t.equal(eventKit.record(reminder).due, .day(today), "a due date reads back")
+    let gregorian = CalendarClock(timeZone: .current).calendar
+    func fields(_ date: Date) -> DateComponents { gregorian.dateComponents([.year, .month, .day], from: date) }
+    func day(_ offset: Int) -> Date { gregorian.date(byAdding: .day, value: offset, to: today)! }
+    reminder.startDateComponents = fields(today)
+    setDue(.set(.day(day(4))))
+    t.equal(reminder.startDateComponents?.day, fields(today).day, "an earlier start date is left alone")
+    setDue(.set(.day(day(-3))))
+    t.equal(reminder.startDateComponents?.day, fields(day(-3)).day, "a start date after the new due date moves to it")
+    setDue(.set(.time(noon)))
+    t.equal(reminder.startDateComponents?.hour, gregorian.component(.hour, from: noon), "a start equal to the due date follows it, time included")
+    reminder.startDateComponents = gregorian.dateComponents([.year, .month, .day, .hour, .minute], from: day(-1).addingTimeInterval(3600))
+    setDue(.set(.day(day(1))))
+    t.equal(reminder.startDateComponents?.day, fields(day(-1)).day, "an earlier start time keeps its day")
+    t.equal(reminder.startDateComponents?.hour, nil, "and loses its time when the due date has none")
     setDue(.clear)
     t.equal(eventKit.record(reminder).due, nil, "clearing the due date")
 

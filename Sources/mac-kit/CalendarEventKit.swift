@@ -151,6 +151,7 @@ final class EventKitStore: CalendarStore, @unchecked Sendable {
         return calendar
     }
 
+    /// A start or due date, in mac-kit's terms.
     private static func due(_ components: DateComponents?) -> ReminderDue? {
         guard var fields = components else { return nil }
         var calendar = gregorian
@@ -214,15 +215,13 @@ final class EventKitStore: CalendarStore, @unchecked Sendable {
         if let listID = changes.listID { reminder.calendar = try calendar(listID, .reminder) }
         if let change = changes.due {
             moveAlerts(of: reminder, to: change)
+            moveStart(of: reminder, to: change)
             switch change {
             case .clear:
-                reminder.startDateComponents = nil
                 reminder.dueDateComponents = nil
             case .set(let due):
-                let fields = Self.components(due)
                 // A start later than the new due date would be refused.
-                if reminder.startDateComponents != nil { reminder.startDateComponents = fields }
-                reminder.dueDateComponents = fields
+                reminder.dueDateComponents = Self.components(due)
             }
         }
         if let completed = changes.completed, completed != reminder.isCompleted { reminder.isCompleted = completed }
@@ -244,6 +243,22 @@ final class EventKitStore: CalendarStore, @unchecked Sendable {
         }
         let alreadySet = (reminder.alarms ?? []).contains { $0.absoluteDate == new }
         if !alreadySet { reminder.addAlarm(EKAlarm(absoluteDate: new)) }
+    }
+
+    /// A start equal to the due date (how iOS saves them) follows it. Any other
+    /// start stays, but never after the due date, and with a time only if the
+    /// due date has one: EventKit has a single all-day flag for both.
+    private func moveStart(of reminder: EKReminder, to change: ReminderChanges.DueChange) {
+        guard let start = Self.due(reminder.startDateComponents) else { return }
+        let followsDue = start == Self.due(reminder.dueDateComponents)
+        switch change {
+        case .clear:
+            if followsDue { reminder.startDateComponents = nil }
+        case .set(let due):
+            let date = followsDue ? due.date : min(start.date, due.date)
+            if case .time = due { reminder.startDateComponents = Self.components(.time(date)) }
+            else { reminder.startDateComponents = Self.components(.day(date)) }
+        }
     }
 
     func createReminder(_ fields: ReminderChanges, listID: String) throws -> ReminderRecord {

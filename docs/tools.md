@@ -240,7 +240,7 @@ A `due` date sets no alert; a `due` time also sets an alert at that time.
 
 **Arguments:** `id` (required), `title`, `due`, `priority`, `notes`, `completed`, `list_id`
 
-A new `due` time moves the alerts along with it; a date or `""` removes them (location alerts stay). `""` clears the due date, except on a repeating reminder, which needs one.
+A new `due` time moves the alerts along with it; a date or `""` removes them (location alerts stay). A start date set in another app follows a due date it was equal to, and otherwise only moves if it would fall after the new one. `""` clears the due date, except on a repeating reminder, which needs one.
 
 ## `reminder_delete`
 
