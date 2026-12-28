@@ -1775,8 +1775,15 @@ struct SelfTestCommand: ParsableCommand {
         t.equal(leg["miles"] as? Double, 28.3, "json: miles")
         t.check(etaJSONText(leg).contains("\"miles\":28.3,\"minutes\":41.5,"), "json: numbers are written as they read")
         t.equal(leg["ok"] as? Bool, true, "json: ok")
-        t.check((leg["depart"] as? String)?.hasPrefix("2027-03-13T") == true || (leg["depart"] as? String)?.hasPrefix("2027-03-14T") == true,
-                "json: departure echoed")
+        t.equal((leg["depart"] as? String).map { try? parseDepart($0) }, nineLocal, "json: departure echoed as the same moment")
+        t.equal(try parseDepart("2027-03-13T09:00-08:00"), nineLocal, "depart: a zone without seconds")
+        t.equal(try parseDepart(" 2027-03-13 09:00\n", zone: pacific), nineLocal, "depart: surrounding whitespace and newline")
+        t.throwsError(matching: { $0.contains("legs[1]") && $0.contains("ISO 8601") }, "batch: a bad departure names its leg") {
+            _ = try parseEtaLegs([["from": "A", "to": "B"], ["from": "B", "to": "C", "depart": "tomorrow"]])
+        }
+        t.equal(etaErrorText(ToolError("No route found")), "No route found", "error text: our own message as is")
+        t.check(!etaErrorText(NSError(domain: "MKErrorDomain", code: 2, userInfo: ["dump": "GEOProblemDetail"])).contains("GEOProblemDetail"),
+                "error text: a system error is not dumped")
 
         try t.finish()
     }

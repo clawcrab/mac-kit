@@ -111,7 +111,7 @@ struct Eta: AsyncParsableCommand {
         }
         let when = try depart.map { try parseDepart($0) }
         if json {
-            print(await etaJSONText(for: EtaQuery(from: from!, to: to!, transport: transport, depart: when)))
+            print(try await etaJSONText(for: EtaQuery(from: from!, to: to!, transport: transport, depart: when)))
         } else {
             print(try await etaText(from: from!, to: to!, transport: transport, depart: when))
         }

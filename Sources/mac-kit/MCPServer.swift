@@ -425,8 +425,8 @@ struct MCPServer {
                 let lon = (args["lon"] as? NSNumber)?.doubleValue
                 text = try await geocodeText(query: query, lat: lat, lon: lon)
             case "map_eta":
-                if args["legs"] != nil {
-                    text = await etaBatchJSONText(try parseEtaLegs(args["legs"]))
+                if let legs = args["legs"], !(legs is NSNull) {
+                    text = await etaBatchJSONText(try parseEtaLegs(legs))
                     break
                 }
                 guard let from = args["from"] as? String, !from.isEmpty,
@@ -435,8 +435,8 @@ struct MCPServer {
                 }
                 let transport = args["transport"] as? String ?? "driving"
                 let depart = try (args["depart"] as? String).map { try parseDepart($0) }
-                if (args["format"] as? String) == "json" {
-                    text = await etaJSONText(for: EtaQuery(from: from, to: to, transport: transport, depart: depart))
+                if (args["format"] as? String)?.lowercased() == "json" {
+                    text = try await etaJSONText(for: EtaQuery(from: from, to: to, transport: transport, depart: depart))
                 } else {
                     text = try await etaText(from: from, to: to, transport: transport, depart: depart)
                 }

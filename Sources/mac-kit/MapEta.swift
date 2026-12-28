@@ -44,11 +44,19 @@ func parseLatLon(_ text: String) -> CLLocationCoordinate2D? {
 /// ISO 8601 with a zone ("2027-03-14T09:00:00-07:00", "…Z"), or without one
 /// ("2027-03-14T09:00", "2027-03-14 09:00"), which is read in `zone`.
 func parseDepart(_ text: String, zone: TimeZone = .current) throws -> Date {
-    let trimmed = text.trimmingCharacters(in: .whitespaces)
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     for options: ISO8601DateFormatter.Options in [[.withInternetDateTime], [.withInternetDateTime, .withFractionalSeconds]] {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = options
         if let date = iso.date(from: trimmed) { return date }
+    }
+    // With a zone but no seconds ("…T09:00-07:00"), which ISO8601DateFormatter refuses.
+    for format in ["yyyy-MM-dd'T'HH:mmXXXXX", "yyyy-MM-dd HH:mmXXXXX"] {
+        let zoned = DateFormatter()
+        zoned.locale = Locale(identifier: "en_US_POSIX")
+        zoned.dateFormat = format
+        zoned.isLenient = false
+        if let date = zoned.date(from: trimmed) { return date }
     }
     for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
         let local = DateFormatter()
@@ -80,7 +88,12 @@ func parseEtaLegs(_ raw: Any?) throws -> [EtaQuery] {
         }
         let transport = (leg["transport"] as? String ?? "driving").lowercased()
         _ = try transportType(from: transport)
-        let depart = try (leg["depart"] as? String).map { try parseDepart($0) }
+        let depart: Date?
+        do {
+            depart = try (leg["depart"] as? String).map { try parseDepart($0) }
+        } catch {
+            throw ToolError("legs[\(index)]: \(error)")
+        }
         return EtaQuery(from: from, to: to, transport: transport, depart: depart)
     }
 }
@@ -197,16 +210,21 @@ func etaJSON(_ result: EtaResult, query: EtaQuery) -> [String: Any] {
                       route: result.routes.first?.name, depart: result.depart)
 }
 
-/// One leg as JSON text. A failed lookup is still an answer: {"ok": false, "error": …}.
-func etaJSONText(for query: EtaQuery, cache: PlaceCache? = nil) async -> String {
-    etaJSONText(await etaJSONOrError(query, cache: cache))
+/// One leg as JSON text. A failed lookup throws, like the text form.
+func etaJSONText(for query: EtaQuery) async throws -> String {
+    etaJSONText(etaJSON(try await computeEta(query), query: query))
+}
+
+/// What went wrong, in a line: our own message, or the system's short one (never the raw NSError dump).
+func etaErrorText(_ error: Error) -> String {
+    error is ToolError ? "\(error)" : error.localizedDescription
 }
 
 func etaJSONOrError(_ query: EtaQuery, cache: PlaceCache?) async -> [String: Any] {
     do {
         return etaJSON(try await computeEta(query, cache: cache), query: query)
     } catch {
-        return ["ok": false, "from": ["query": query.from], "to": ["query": query.to], "error": "\(error)"]
+        return ["ok": false, "from": ["query": query.from], "to": ["query": query.to], "error": etaErrorText(error)]
     }
 }
 
@@ -214,7 +232,8 @@ func etaJSONOrError(_ query: EtaQuery, cache: PlaceCache?) async -> [String: Any
 func etaBatchJSONText(_ legs: [EtaQuery]) async -> String {
     let cache = PlaceCache()
     var out: [[String: Any]] = []
-    for leg in legs {
+    for (index, leg) in legs.enumerated() {
+        if index > 0 { try? await Task.sleep(nanoseconds: 300_000_000) }
         out.append(await etaJSONOrError(leg, cache: cache))
     }
     return etaJSONText(["legs": out])
