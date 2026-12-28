@@ -1,4 +1,5 @@
 import ArgumentParser
+import CoreLocation
 import Foundation
 import JavaScriptCore
 import SQLite3
@@ -1731,6 +1732,51 @@ struct SelfTestCommand: ParsableCommand {
         }
 
         runCalendarSelfTests(t)
+
+        // MARK: map_eta: coordinates, departure times, batch requests, JSON shape
+
+        t.equal(parseLatLon("47.6205, -122.3493")?.longitude, -122.3493, "latlon: with a space")
+        t.equal(parseLatLon("47.6205,-122.3493")?.latitude, 47.6205, "latlon: without a space")
+        t.check(parseLatLon("100, 200") == nil, "latlon: whole numbers stay text")
+        t.check(parseLatLon("91.5, 10.0") == nil, "latlon: latitude out of range")
+        t.check(parseLatLon("400 Broad St, Seattle") == nil, "latlon: an address")
+        t.check(parseLatLon("47.6, -122.3, 5.0") == nil, "latlon: three numbers")
+
+        let pacific = TimeZone(identifier: "America/Los_Angeles")!
+        let nineLocal = try parseDepart("2027-03-13T09:00:00-08:00")
+        t.equal(try parseDepart("2027-03-13T17:00:00Z"), nineLocal, "depart: Z and an offset name the same moment")
+        t.equal(try parseDepart("2027-03-13 09:00", zone: pacific), nineLocal, "depart: no zone is local time")
+        t.equal(try parseDepart("2027-03-13T09:00", zone: pacific), nineLocal, "depart: T without seconds")
+        t.equal(isoString(nineLocal, zone: pacific), "2027-03-13T09:00:00-08:00", "depart: written back with its offset")
+        t.throwsError(matching: { $0.contains("ISO 8601") }, "depart: nonsense is refused") {
+            _ = try parseDepart("tomorrow morning")
+        }
+
+        let legs = try parseEtaLegs([["from": "A", "to": "B"],
+                                     ["from": "B", "to": "C", "transport": "Walking", "depart": "2027-03-13T09:00:00-08:00"]])
+        t.equal(legs, [EtaQuery(from: "A", to: "B"),
+                       EtaQuery(from: "B", to: "C", transport: "walking", depart: nineLocal)], "batch: legs read, driving by default")
+        t.throwsError(matching: { $0.contains("legs[1]") }, "batch: a leg without an end names its index") {
+            _ = try parseEtaLegs([["from": "A", "to": "B"], ["from": "B"]])
+        }
+        t.throwsError(matching: { $0.contains("non-empty") }, "batch: an empty list is refused") { _ = try parseEtaLegs([]) }
+        t.throwsError(matching: { $0.contains("Unknown transport") }, "batch: an unknown transport is refused") {
+            _ = try parseEtaLegs([["from": "A", "to": "B", "transport": "boat"]])
+        }
+        t.throwsError(matching: { $0.contains("At most") }, "batch: too many legs are refused") {
+            _ = try parseEtaLegs(Array(repeating: ["from": "A", "to": "B"], count: etaBatchLimit + 1))
+        }
+
+        let here = etaPlaceJSON(query: "home", name: "", address: "", coordinate: CLLocationCoordinate2D(latitude: 47.620512, longitude: -122.349304))
+        t.equal(etaJSONText(here), "{\"lat\":47.62051,\"lon\":-122.3493,\"query\":\"home\"}", "json: a bare coordinate has no name or address")
+        let leg = etaLegJSON(from: here, to: here, transport: "driving", seconds: 2490, meters: 45_544.4,
+                             traffic: "predicted", route: "CA-1 S", depart: nineLocal)
+        t.equal(leg["minutes"] as? Double, 41.5, "json: minutes to one decimal")
+        t.equal(leg["miles"] as? Double, 28.3, "json: miles")
+        t.check(etaJSONText(leg).contains("\"miles\":28.3,\"minutes\":41.5,"), "json: numbers are written as they read")
+        t.equal(leg["ok"] as? Bool, true, "json: ok")
+        t.check((leg["depart"] as? String)?.hasPrefix("2027-03-13T") == true || (leg["depart"] as? String)?.hasPrefix("2027-03-14T") == true,
+                "json: departure echoed")
 
         try t.finish()
     }

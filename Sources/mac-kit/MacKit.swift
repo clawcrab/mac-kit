@@ -65,20 +65,56 @@ struct Geocode: AsyncParsableCommand {
 
 struct Eta: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Travel time and route between two places."
+        abstract: "Travel time and route between two places.",
+        discussion: """
+        Places are addresses, place names, or "lat,lon".
+        --batch reads {"legs": [{"from", "to", "transport"?, "depart"?}]} on stdin and prints {"legs": [...]} as JSON.
+        """
     )
 
     @Argument(help: "Origin address or place name")
-    var from: String
+    var from: String?
 
     @Argument(help: "Destination address or place name")
-    var to: String
+    var to: String?
 
     @Option(help: "Transport mode: driving, walking, or transit")
     var transport: String = "driving"
 
+    @Option(help: "Departure time, ISO 8601 (2027-03-14T09:00:00-07:00, or 2027-03-14 09:00 local). Driving traffic is then predicted for that time.")
+    var depart: String?
+
+    @Flag(help: "Print one JSON object instead of text")
+    var json = false
+
+    @Flag(help: "Read legs as JSON on stdin, print JSON")
+    var batch = false
+
+    func validate() throws {
+        if batch {
+            guard from == nil, to == nil, depart == nil else {
+                throw ValidationError("--batch takes its legs from stdin, not from arguments")
+            }
+        } else if from == nil || to == nil {
+            throw ValidationError("Give an origin and a destination, or --batch")
+        }
+    }
+
     func run() async throws {
-        print(try await etaText(from: from, to: to, transport: transport))
+        if batch {
+            let input = FileHandle.standardInput.readDataToEndOfFile()
+            guard let body = try? JSONSerialization.jsonObject(with: input) as? [String: Any] else {
+                throw ToolError("--batch expects a JSON object on stdin: {\"legs\": [...]}")
+            }
+            print(await etaBatchJSONText(try parseEtaLegs(body["legs"])))
+            return
+        }
+        let when = try depart.map { try parseDepart($0) }
+        if json {
+            print(await etaJSONText(for: EtaQuery(from: from!, to: to!, transport: transport, depart: when)))
+        } else {
+            print(try await etaText(from: from!, to: to!, transport: transport, depart: when))
+        }
     }
 }
 
