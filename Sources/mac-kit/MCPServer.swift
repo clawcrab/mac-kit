@@ -434,8 +434,8 @@ struct MCPServer {
                     throw ToolError("map_eta requires \"from\" and \"to\" (or \"legs\")")
                 }
                 let transport = args["transport"] as? String ?? "driving"
-                let depart = try (args["depart"] as? String).map { try parseDepart($0) }
-                if (args["format"] as? String)?.lowercased() == "json" {
+                let depart = try optionalString(args["depart"], "depart").map { try parseDepart($0) }
+                if try optionalString(args["format"], "format")?.lowercased() == "json" {
                     text = try await etaJSONText(for: EtaQuery(from: from, to: to, transport: transport, depart: depart))
                 } else {
                     text = try await etaText(from: from, to: to, transport: transport, depart: depart)

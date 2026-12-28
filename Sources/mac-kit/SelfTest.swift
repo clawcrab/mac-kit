@@ -1781,6 +1781,14 @@ struct SelfTestCommand: ParsableCommand {
         t.throwsError(matching: { $0.contains("legs[1]") && $0.contains("ISO 8601") }, "batch: a bad departure names its leg") {
             _ = try parseEtaLegs([["from": "A", "to": "B"], ["from": "B", "to": "C", "depart": "tomorrow"]])
         }
+        t.throwsError(matching: { $0.contains("legs[0]") && $0.contains("\"depart\" must be text") }, "batch: a departure that is not text is refused") {
+            _ = try parseEtaLegs([["from": "A", "to": "B", "depart": 1_800_000_000]])
+        }
+        t.throwsError(matching: { $0.contains("\"transport\" must be text") }, "batch: a transport that is not text is refused") {
+            _ = try parseEtaLegs([["from": "A", "to": "B", "transport": 5]])
+        }
+        t.equal(try parseEtaLegs([["from": "A", "to": "B", "depart": NSNull(), "transport": NSNull()]]), [EtaQuery(from: "A", to: "B")],
+                "batch: null means not given")
         t.equal(etaErrorText(ToolError("No route found")), "No route found", "error text: our own message as is")
         t.check(!etaErrorText(NSError(domain: "MKErrorDomain", code: 2, userInfo: ["dump": "GEOProblemDetail"])).contains("GEOProblemDetail"),
                 "error text: a system error is not dumped")

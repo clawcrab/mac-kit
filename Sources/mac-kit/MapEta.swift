@@ -69,6 +69,13 @@ func parseDepart(_ text: String, zone: TimeZone = .current) throws -> Date {
     throw ToolError("Cannot read departure time \"\(text)\". Use ISO 8601, e.g. 2027-03-14T09:00:00-07:00 or 2027-03-14 09:00 (local time).")
 }
 
+/// An optional text argument: absent or null is nil; anything that is not text is refused, never read as the default.
+func optionalString(_ value: Any?, _ name: String) throws -> String? {
+    guard let value, !(value is NSNull) else { return nil }
+    guard let text = value as? String else { throw ToolError("\"\(name)\" must be text") }
+    return text
+}
+
 let etaBatchLimit = 40
 
 /// The `legs` list of a batch request. A leg that cannot be read is an error for the whole
@@ -86,11 +93,12 @@ func parseEtaLegs(_ raw: Any?) throws -> [EtaQuery] {
               let to = leg["to"] as? String, !to.isEmpty else {
             throw ToolError("legs[\(index)] needs \"from\" and \"to\"")
         }
-        let transport = (leg["transport"] as? String ?? "driving").lowercased()
-        _ = try transportType(from: transport)
+        let transport: String
         let depart: Date?
         do {
-            depart = try (leg["depart"] as? String).map { try parseDepart($0) }
+            transport = (try optionalString(leg["transport"], "transport") ?? "driving").lowercased()
+            _ = try transportType(from: transport)
+            depart = try optionalString(leg["depart"], "depart").map { try parseDepart($0) }
         } catch {
             throw ToolError("legs[\(index)]: \(error)")
         }
@@ -196,9 +204,9 @@ func computeEta(_ query: EtaQuery, cache: PlaceCache? = nil, now: Date = Date())
                      meters: best.distance, routes: routes, depart: depart)
 }
 
-func describeEndpoint(_ item: MKMapItem) -> String {
-    // A bare coordinate has no address; MapKit names it "Unknown Location".
-    formatAddress(item.placemark).isEmpty ? formatCoordinate(item.placemark.coordinate) : describeMapItem(item)
+/// A place asked for by coordinate is shown as that coordinate (MapKit names it "Unknown Location"); any other as before.
+func describeEndpoint(_ item: MKMapItem, asked: String) -> String {
+    parseLatLon(asked) == nil ? describeMapItem(item) : formatCoordinate(item.placemark.coordinate)
 }
 
 func etaJSON(_ result: EtaResult, query: EtaQuery) -> [String: Any] {
@@ -243,8 +251,8 @@ func etaText(from: String, to: String, transport: String, depart: Date? = nil) a
     let result = try await computeEta(EtaQuery(from: from, to: to, transport: transport, depart: depart))
 
     var header = """
-    From: \(describeEndpoint(result.fromItem))
-    To: \(describeEndpoint(result.toItem))
+    From: \(describeEndpoint(result.fromItem, asked: from))
+    To: \(describeEndpoint(result.toItem, asked: to))
     Transport: \(result.transport)
     """
     if let depart = result.depart {
