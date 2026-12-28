@@ -20,11 +20,15 @@ Uses `CLGeocoder`: pass either `query` (forward) or `lat` + `lon` (reverse).
 
 ## `map_eta`
 
-**Arguments:** `from`, `to` (required), `transport` (default driving)
+**Arguments:** `from`, `to` (or `legs`), `transport` (default driving), `depart`, `format` (default text)
 
 Best route ETA/distance/first steps + alternative routes
 
-Uses `MKDirections`. Transit returns an ETA only, no steps.
+Uses `MKDirections`. Transit returns an ETA only, no steps. `from` and `to` take an address, a place name, or `"lat,lon"`.
+
+- `depart`: ISO 8601 (`2027-03-14T09:00:00-07:00`, or `2027-03-14 09:00` read as local time). Driving traffic is then predicted for that time. A time already past (or less than a minute ahead) is treated as now, and the answer then carries no departure time.
+- `format: "json"`: one object: `ok`, `minutes`, `miles`, `traffic` (`current`, `predicted`, `none`), `route`, `depart` (when one was used), and `from`/`to` each with `query`, `name`, `address`, `lat`, `lon`. A failed lookup is a tool error, as in text form.
+- `legs`: up to 40 legs in one call, `[{from, to, transport?, depart?}]`, answered as `{"legs": [...]}` with one JSON entry per leg in order. Legs run one after another; a leg that fails answers `{"ok": false, "error": …}` in its place and does not stop the others. A request that cannot be read at all (no `from`, an unreadable `depart`) is refused whole, naming the leg. `transport` and `depart` outside `legs` are not applied to the legs. A place that appears in several legs is looked up once.
 
 ## `safari_open`
 

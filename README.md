@@ -32,6 +32,8 @@ mac-kit geocode "400 Broad St Seattle"
 mac-kit geocode --lat 47.6205 --lon -122.3493        # reverse
 mac-kit eta "1 Apple Park Way Cupertino" "SEA airport"     # driving by default
 mac-kit eta "Pike Place Market" "Space Needle" --transport walking
+mac-kit eta "Pike Place Market" "SEA airport" --depart "2027-03-14 17:30" --json   # predicted traffic, one JSON object
+echo '{"legs":[{"from":"Pike Place Market","to":"Space Needle"},{"from":"Space Needle","to":"47.6062,-122.3321","transport":"walking"}]}' | mac-kit eta --batch
 ```
 
 Transport modes: `driving` (ETA includes current traffic), `walking`, `transit` (ETA only — MapKit does not provide transit route steps).
@@ -154,7 +156,7 @@ Speaks MCP over stdio (newline-delimited JSON-RPC 2.0). Exposes thirty-one tools
 | --- | --- | --- |
 | [`map_search`](docs/tools.md#map_search) | `query` (required), `near`, `limit` (default 5) | POI search: name, address, coordinates, phone/URL |
 | [`map_geocode`](docs/tools.md#map_geocode) | `query` OR `lat` + `lon` | Address ↔ coordinates |
-| [`map_eta`](docs/tools.md#map_eta) | `from`, `to` (required), `transport` (default driving) | Route ETA/distance (driving includes traffic) + alternatives |
+| [`map_eta`](docs/tools.md#map_eta) | `from`, `to` (or `legs`), `transport` (default driving), `depart`, `format` | Route ETA/distance (driving includes traffic, predicted with `depart`) + alternatives; JSON and several legs at once on request |
 | [`safari_open`](docs/tools.md#safari_open) | `url` (required) | Opens a URL in Safari and waits for load |
 | [`safari_snapshot`](docs/tools.md#safari_snapshot) | — | Interactive elements with refs for click/fill |
 | [`safari_click`](docs/tools.md#safari_click) | `ref` (required) | Clicks an element by ref |

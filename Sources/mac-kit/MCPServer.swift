@@ -47,19 +47,25 @@ struct MCPServer {
         ],
         [
             "name": "map_eta",
-            "description": "Travel time and route between two places via Apple Maps. Driving ETA includes current traffic. Returns the best route plus alternatives.",
+            "description": "Travel time and route between two places via Apple Maps. Driving ETA includes current traffic, or predicted traffic with depart. Returns the best route plus alternatives; format=json or legs (several at once) return JSON.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "from": ["type": "string", "description": "Origin address or place name"],
-                    "to": ["type": "string", "description": "Destination address or place name"],
+                    "from": ["type": "string", "description": "Origin: address, place name, or \"lat,lon\""],
+                    "to": ["type": "string", "description": "Destination: address, place name, or \"lat,lon\""],
                     "transport": [
                         "type": "string",
                         "enum": ["driving", "walking", "transit"],
                         "description": "Transport mode (default driving). Transit returns ETA only, no steps."
+                    ],
+                    "depart": ["type": "string", "description": "Departure time, ISO 8601 (2027-03-14T09:00:00-07:00, or 2027-03-14 09:00 local). Default now."],
+                    "format": ["type": "string", "enum": ["text", "json"], "description": "json: minutes, miles, both ends with coordinates (default text)"],
+                    "legs": [
+                        "type": "array",
+                        "description": "Several legs in one call, instead of from/to: [{from, to, transport?, depart?}]. Answers JSON, one entry per leg, each ok or with its error.",
+                        "items": ["type": "object"]
                     ]
-                ],
-                "required": ["from", "to"]
+                ]
             ]
         ],
         [
@@ -419,12 +425,21 @@ struct MCPServer {
                 let lon = (args["lon"] as? NSNumber)?.doubleValue
                 text = try await geocodeText(query: query, lat: lat, lon: lon)
             case "map_eta":
+                if let legs = args["legs"], !(legs is NSNull) {
+                    text = await etaBatchJSONText(try parseEtaLegs(legs))
+                    break
+                }
                 guard let from = args["from"] as? String, !from.isEmpty,
                       let to = args["to"] as? String, !to.isEmpty else {
-                    throw ToolError("map_eta requires \"from\" and \"to\"")
+                    throw ToolError("map_eta requires \"from\" and \"to\" (or \"legs\")")
                 }
                 let transport = args["transport"] as? String ?? "driving"
-                text = try await etaText(from: from, to: to, transport: transport)
+                let depart = try optionalString(args["depart"], "depart").map { try parseDepart($0) }
+                if try optionalString(args["format"], "format")?.lowercased() == "json" {
+                    text = try await etaJSONText(for: EtaQuery(from: from, to: to, transport: transport, depart: depart))
+                } else {
+                    text = try await etaText(from: from, to: to, transport: transport, depart: depart)
+                }
             case "safari_open":
                 guard let url = args["url"] as? String, !url.isEmpty else {
                     throw ToolError("safari_open requires \"url\"")
